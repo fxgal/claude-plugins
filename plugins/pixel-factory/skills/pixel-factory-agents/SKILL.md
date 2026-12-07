@@ -174,7 +174,7 @@ Cada evento es un objeto; solo `agentId` es obligatorio. Los campos ausentes con
 | `name` | string | Nombre en la placa (≤ 48) |
 | `zone` | `planning` · `assembly` · `qa` | También acepta `planner`, `scout`, `builder`, `worker`, `reviewer`, `judge`; si falta se deduce de `role` |
 | `role` | string | Rol libre («planner», «builder backend», «juez»…) |
-| `state` | `idle` · `thinking` · `working` · `handoff` · `approval_needed` · `completed` | Animación del operador |
+| `state` | `idle` · `thinking` · `working` · `handoff` · `approval_needed` · `completed` · `awaiting` | Animación del operador; `awaiting` («TU TURNO», con «?») es la sesión que terminó el turno y espera tu mensaje |
 | `currentTask` | string | Tarea actual (placa y registro) |
 | `tool` | string | Herramienta en uso |
 | `toolDetail` | string | Detalle corto (fichero, comando descrito) |

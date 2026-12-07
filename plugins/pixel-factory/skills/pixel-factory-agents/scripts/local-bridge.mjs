@@ -894,7 +894,7 @@ function createTailer(o, F) {
           } else {
             F.upsert(
               f.agentId,
-              { state: "completed", currentTask: "Esperando tu respuesta", tool: "", toolDetail: "", message: clip(oneLine(b.text), 140), xp: xpOf(f.agentId) + 10 },
+              { state: "awaiting", currentTask: "Esperando tu respuesta", tool: "", toolDetail: "", message: clip(oneLine(b.text), 140), xp: xpOf(f.agentId) + 10 },
               { silent },
             );
           }
@@ -980,7 +980,7 @@ function createTailer(o, F) {
     const m = F.meta.get(f.agentId);
     if (m) m.lastActivity = st.mtimeMs;
     const a = F.agents.get(f.agentId);
-    if (a && Date.now() - st.mtimeMs > IDLE_MS && a.state !== "approval_needed") {
+    if (a && Date.now() - st.mtimeMs > IDLE_MS && a.state !== "approval_needed" && a.state !== "awaiting") {
       F.upsert(f.agentId, { state: "idle", currentTask: "En espera", tool: "", toolDetail: "" }, { silent: true });
       if (m) m.lastActivity = st.mtimeMs;
     }
@@ -1504,7 +1504,12 @@ function startServer(o, F, tailer, token) {
         const a = F.agents.get(p.agentId);
         if (a && a.approval && a.approval.requestId === p.requestId) {
           const what = p.kind === "question" || p.kind === "text_question" ? "la pregunta se responde" : "el permiso se decide";
-          F.upsert(p.agentId, { approval: { ...a.approval, expired: true }, message: `Sin respuesta en la planta: ${what} en la terminal` });
+          // A text question has no terminal dialog: once the hook stops waiting, the turn is over and it is the user's turn.
+          if (p.kind === "text_question") {
+            F.upsert(p.agentId, { state: "awaiting", currentTask: "Esperando tu respuesta en la terminal", message: `Sin respuesta en la planta: ${what} en la terminal` });
+          } else {
+            F.upsert(p.agentId, { approval: { ...a.approval, expired: true }, message: `Sin respuesta en la planta: ${what} en la terminal` });
+          }
         }
       }
       return { ok: true };

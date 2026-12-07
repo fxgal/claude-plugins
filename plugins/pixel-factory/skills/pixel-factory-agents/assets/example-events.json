@@ -847,5 +847,16 @@
       }
     ],
     "message": ""
+  },
+  {
+    "t": 37,
+    "agentId": "planner-1",
+    "name": "Arquitecta Vega",
+    "zone": "planning",
+    "role": "planner",
+    "avatar": "scientist",
+    "state": "awaiting",
+    "currentTask": "Esperando tu respuesta",
+    "message": "PR lista. ¿La paso a revisión o espero a los tests de integración?"
   }
 ]

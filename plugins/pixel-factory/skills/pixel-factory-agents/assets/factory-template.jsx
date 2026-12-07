@@ -29,6 +29,7 @@ const STATE_INFO = {
   handoff: { label: "ENTREGANDO", color: "#a78bfa" },
   approval_needed: { label: "ALERTA", color: "#ef4444" },
   completed: { label: "LOTE APROBADO", color: "#22c55e" },
+  awaiting: { label: "TU TURNO", color: "#facc15" },
 };
 const ACTIVE_STATES = new Set(["thinking", "working", "handoff", "approval_needed"]);
 const STATE_ALIASES = {
@@ -39,6 +40,7 @@ const STATE_ALIASES = {
   approval_needed: "approval_needed", approval: "approval_needed", needs_approval: "approval_needed",
   blocked: "approval_needed", alert: "approval_needed",
   completed: "completed", complete: "completed", done: "completed", success: "completed", finished: "completed",
+  awaiting: "awaiting", awaiting_input: "awaiting", waiting_for_user: "awaiting", your_turn: "awaiting", input_needed: "awaiting",
 };
 const TASK_STATUS = {
   done: { label: "ENSAMBLADO", color: "#22c55e", mark: "■" },
@@ -111,7 +113,7 @@ function agentKind(a) {
 }
 function eyeColor(state) {
   return (
-    { working: "#22d3ee", thinking: "#60a5fa", approval_needed: "#ef4444", completed: "#4ade80", handoff: "#a78bfa" }[
+    { working: "#22d3ee", thinking: "#60a5fa", approval_needed: "#ef4444", completed: "#4ade80", handoff: "#a78bfa", awaiting: "#facc15" }[
       state
     ] || "#64748b"
   );
@@ -359,6 +361,24 @@ function drawCheckBadge(g, x, y) {
   for (const [px, py] of [[2, 5], [3, 6], [4, 7], [5, 6], [6, 5], [7, 4], [8, 3]]) g.fillRect(x + px, y + py, 1, 2);
 }
 
+/** 5x7 pixel question mark, shared by the screen, the bubble and the badge. */
+const QUESTION_GLYPH = [[1, 0], [2, 0], [3, 0], [0, 1], [4, 1], [4, 2], [3, 3], [2, 4], [2, 6]];
+
+function drawQuestionBadge(g, x, y) {
+  g.fillStyle = "#0b0d10";
+  g.fillRect(x + 1, y - 1, 9, 13);
+  g.fillRect(x - 1, y + 1, 13, 9);
+  g.fillRect(x, y, 11, 11);
+  g.fillStyle = "#ca8a04";
+  g.fillRect(x + 2, y, 7, 11);
+  g.fillRect(x, y + 2, 11, 7);
+  g.fillRect(x + 1, y + 1, 9, 9);
+  g.fillStyle = "#facc15";
+  g.fillRect(x + 2, y + 1, 3, 1);
+  g.fillStyle = "#fffbeb";
+  for (const [px, py] of QUESTION_GLYPH) g.fillRect(x + 3 + px, y + 2 + py, 1, 1);
+}
+
 /* ----------------------------------------------------------------- events */
 
 function newAgent(id, order) {
@@ -400,7 +420,7 @@ function plateLine(a) {
     return a.tool ? a.tool + ": " + target : target;
   }
   const bg = a.background ? a.background.length : 0;
-  if (bg && (a.state === "idle" || a.state === "completed")) return (a.currentTask || "En espera") + " · " + bg + " en segundo plano";
+  if (bg && (a.state === "idle" || a.state === "completed" || a.state === "awaiting")) return (a.currentTask || "En espera") + " · " + bg + " en segundo plano";
   return a.currentTask || STATE_INFO[a.state].label.toLowerCase();
 }
 
@@ -866,7 +886,7 @@ function drawScreen(g, x, y, w, hh, a, now, variant) {
   const st = a ? a.state : "idle";
   const bg = {
     working: "#0b2a22", thinking: "#0c1f3a", approval_needed: Math.floor(now * 4) % 2 ? "#4a0f0f" : "#2a0a0a",
-    completed: "#0f3a1a", handoff: "#1e1636",
+    completed: "#0f3a1a", handoff: "#1e1636", awaiting: "#33290a",
   }[st] || "#10161d";
   g.fillStyle = bg;
   g.fillRect(x, y, w, hh);
@@ -908,6 +928,13 @@ function drawScreen(g, x, y, w, hh, a, now, variant) {
     const cx = x + Math.floor(w / 2) - 4;
     const cy = y + Math.floor(hh / 2);
     for (const [px, py] of [[0, 0], [1, 1], [2, 2], [3, 1], [4, 0], [5, -1], [6, -2]]) g.fillRect(cx + px, cy + py, 1, 1);
+  } else if (st === "awaiting") {
+    if (Math.floor(now * 1.5) % 3 !== 2) {
+      g.fillStyle = "#fde047";
+      const cx = x + Math.floor(w / 2) - 2;
+      const cy = y + Math.floor(hh / 2) - 3;
+      for (const [px, py] of QUESTION_GLYPH) g.fillRect(cx + px, cy + py, 1, 1);
+    }
   } else {
     g.fillStyle = "#334155";
     const t = Math.floor(now * 2);
@@ -1162,6 +1189,7 @@ function drawMachine(g, st, a, now, particles) {
     }
     drawCheckBadge(g, m.x + m.w - 14, m.y + m.h - 14);
   }
+  if (a && a.state === "awaiting") drawQuestionBadge(g, m.x + m.w - 14, m.y + m.h - 14);
 }
 
 function drawBubble(g, fx, fy, now, kind) {
@@ -1175,6 +1203,11 @@ function drawBubble(g, fx, fy, now, kind) {
   g.fillStyle = "#f8fafc";
   g.fillRect(bx + 1, by + 1, 19, 13);
   g.fillRect(bx + 14, by + 14, 2, 2);
+  if (kind === "ask") {
+    g.fillStyle = Math.floor(now * 2) % 2 ? "#ca8a04" : "#a16207";
+    for (const [px, py] of QUESTION_GLYPH) g.fillRect(bx + 8 + px, by + 4 + py, 1, 1);
+    return;
+  }
   if (kind === "dots") {
     g.fillStyle = "#334155";
     for (let k = 0; k < 3; k++) if (Math.floor(now * 3) % 4 > k) g.fillRect(bx + 5 + k * 4, by + 7, 2, 2);
@@ -1245,6 +1278,7 @@ function drawAgent(g, a, st, now, isHover, isSel) {
     drawCube(g, fx - 5, sy - 9, now, ZONE_BY_ID[a.zone].color);
   }
   if (a.state === "thinking") drawBubble(g, fx, fy, now, "gear");
+  if (a.state === "awaiting") drawBubble(g, fx, fy, now, "ask");
   if (a.state === "approval_needed" && Math.floor(now * 4) % 2 === 0) {
     g.fillStyle = "#0b0d10";
     g.fillRect(fx + 6, sy - 12, 9, 11);
