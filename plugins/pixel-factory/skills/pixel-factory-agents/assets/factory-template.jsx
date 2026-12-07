@@ -393,6 +393,16 @@ function prepareReplay(raw) {
   return withT.map((x) => Object.assign({}, x.e, { __t: x.t - t0 }));
 }
 
+/** Second line of a station plate: the concrete action (tool and its target) beats the generic task phrase. */
+function plateLine(a) {
+  const detail = String(a.toolDetail || "").trim();
+  if ((a.state === "working" || a.state === "approval_needed") && detail) {
+    const target = /^[~.\w-]*\/\S+$/.test(detail) ? detail.split("/").pop() : detail;
+    return a.tool ? a.tool + ": " + target : target;
+  }
+  return a.currentTask || STATE_INFO[a.state].label.toLowerCase();
+}
+
 function sanitizeQuestions(qs) {
   if (!Array.isArray(qs)) return [];
   return qs
@@ -1504,7 +1514,7 @@ function createEngine(cb) {
       const a = w.agents.get(id);
       if (!a) continue;
       const c = toScreen(st.plate.x, st.plate.y);
-      const pw = 84 * S;
+      const pw = 100 * S;
       const ph = f1 + f2 + 8 * dpr;
       const sel = E.selected === id;
       screenPlate(g, c.x - pw / 2, c.y - ph / 2, pw, ph, sel ? "#fde047" : "#4a5d7e", sel ? "#2b2a12" : "#1c2536");
@@ -1516,7 +1526,7 @@ function createEngine(cb) {
       g.fillText(fitText(g, a.name, pw - 10 * dpr), c.x, c.y - f2 / 2 - dpr);
       g.font = "600 " + f2 + "px " + MONO;
       g.fillStyle = "#e5e7eb";
-      const task = a.currentTask || STATE_INFO[a.state].label.toLowerCase();
+      const task = plateLine(a);
       g.fillText(fitText(g, task, pw - 10 * dpr), c.x, c.y + f1 / 2 + dpr);
       if (a.state === "approval_needed") {
         const m = st.machine;
@@ -2105,6 +2115,7 @@ export default function PixelFactory() {
   const [replay, setReplay] = useState({ idx: 0, total: 0, t: 0, playing: false, speed: 1, demo: false });
   const [orderText, setOrderText] = useState("");
   const [qDraft, setQDraft] = useState({ rid: "", picks: {}, other: {} });
+  const [renaming, setRenaming] = useState(null);
   const [toast, setToast] = useState(null);
   const [busy, setBusy] = useState(false);
   const [manualCopy, setManualCopy] = useState("");
@@ -2299,6 +2310,27 @@ export default function PixelFactory() {
   const act = useCallback(
     async (kind, extra) => {
       if (!agent) return;
+      if (kind === "rename") {
+        const name = String(extra || "").trim().slice(0, 40);
+        if (!canCommand) {
+          engine.applyLive({ agentId: agent.id, name: name || agent.name });
+          setRenaming(null);
+          setToast({ ok: true, text: "Renombrado solo en esta vista" });
+          return;
+        }
+        setBusy(true);
+        try {
+          const res = await postCommand(tokenRef.current, { agentId: agent.id, kind: "rename", text: name });
+          setRenaming(null);
+          setToast({ ok: true, text: (res && res.message) || "Renombrado" });
+        } catch (err) {
+          console.error("pixel-factory: rename failed", err);
+          setToast({ ok: false, text: "Error: " + (err && err.message ? err.message : "desconocido") });
+        } finally {
+          setBusy(false);
+        }
+        return;
+      }
       if (!canCommand) {
         const text = instructionFor(agent, kind, orderText, extra);
         const ok = await copyText(text);
@@ -2348,7 +2380,7 @@ export default function PixelFactory() {
         setBusy(false);
       }
     },
-    [agent, canCommand, orderText],
+    [agent, canCommand, orderText, engine],
   );
 
   const modeBadge = {
@@ -2572,7 +2604,38 @@ export default function PixelFactory() {
         h(
           "div",
           { style: { minWidth: 0, flex: 1 } },
-          h("div", { style: { color: "#fbbf24", fontWeight: 900, fontSize: 14, textShadow: SHADOW_TEXT, wordBreak: "break-word" } }, agent.name),
+          renaming && renaming.id === agent.id
+            ? h("input", {
+                autoFocus: true,
+                value: renaming.text,
+                maxLength: 40,
+                disabled: busy,
+                placeholder: "Nombre (vacío = el de la sesión)",
+                onChange: (e) => setRenaming({ id: agent.id, text: e.target.value }),
+                onKeyDown: (e) => {
+                  if (e.key === "Enter") act("rename", renaming.text);
+                  if (e.key === "Escape") setRenaming(null);
+                },
+                onBlur: () => setRenaming(null),
+                style: {
+                  width: "100%", boxSizing: "border-box", background: "#0b0d10", color: "#fbbf24", border: "2px solid #fbbf24",
+                  fontFamily: MONO, fontSize: 13, fontWeight: 900, padding: "3px 6px",
+                },
+              })
+            : h(
+                "div",
+                { style: { display: "flex", alignItems: "baseline", gap: 6 } },
+                h("div", { style: { color: "#fbbf24", fontWeight: 900, fontSize: 14, textShadow: SHADOW_TEXT, wordBreak: "break-word" } }, agent.name),
+                h(
+                  "button",
+                  {
+                    title: "Renombrar en la fábrica (Enter guarda, Esc cancela)",
+                    onClick: () => setRenaming({ id: agent.id, text: agent.name }),
+                    style: { background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 13, padding: 0, fontFamily: MONO },
+                  },
+                  "✎",
+                ),
+              ),
           label("Avatar", AVATAR_LABEL[agentKind(agent)]),
           label("Zona", zone.label, zone.color),
           label("Rol", agent.role || "Operador de línea"),

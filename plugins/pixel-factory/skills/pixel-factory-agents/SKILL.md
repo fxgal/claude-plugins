@@ -86,6 +86,9 @@ Para parar: `Ctrl+C` (borra `~/.claude/pixel-factory/bridge.json` y las colas).
   RESPONDER se activa cuando todas tienen respuesta; si no respondes, la pregunta sale en la terminal como siempre.
   Funciona en cualquier modo de permisos, también en bypass.
 - Si no hay ninguna pestaña del panel abierta, el hook no espera: permisos y preguntas van directos a la terminal.
+- **Nombres**: cada sesión aparece con su nombre de Claude Code (el de `/rename`, o si no el título automático). Con
+  el ✎ del inspector le pones un alias solo para la fábrica (Enter guarda, vacío vuelve al original); se guarda en
+  `~/.claude/pixel-factory/names.json` y sobrevive a reinicios del bridge. No cambia el nombre de la sesión.
 - **DETENER LÍNEA**: si hay un permiso pendiente lo deniega e interrumpe; si no, deniega la siguiente herramienta y le
   pide a Claude que pare y espere.
 
@@ -113,6 +116,7 @@ curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
 ```
 
 `kind` admite `command` (con `text`), `stop`, `approve`/`deny` (con `requestId` e `inputHash` de `approval`) y
+`rename` (con `text`, hasta 40 caracteres; vacío restaura el nombre original), y
 `answer` (los mismos más `answers`: `{"<texto de la pregunta>": "<etiqueta>" | ["<etiqueta>", …]}`; un texto que no
 sea una etiqueta cuenta como «Otra respuesta»).
 

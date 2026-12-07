@@ -28,6 +28,9 @@ const VENDOR = {
 };
 const STATE_DIR = process.env.PIXEL_FACTORY_HOME || path.join(os.homedir(), ".claude", "pixel-factory");
 const BRIDGE_FILE = path.join(STATE_DIR, "bridge.json");
+const NAMES_FILE = path.join(STATE_DIR, "names.json");
+const ALIAS_KEY_RE = /^[A-Za-z0-9_.-]{1,80}$/;
+const MAX_ALIASES = 500;
 const INBOX_DIR = path.join(STATE_DIR, "inbox");
 const DECISIONS_DIR = path.join(STATE_DIR, "decisions");
 
@@ -375,6 +378,33 @@ function contentText(c) {
   return "";
 }
 
+/** Panel aliases survive restarts; demo runs keep them in memory only. */
+function loadAliases(demo) {
+  const map = new Map();
+  if (demo) return map;
+  let st;
+  try {
+    st = fs.lstatSync(NAMES_FILE);
+  } catch (err) {
+    if (err.code !== "ENOENT") console.warn(`[pixel-factory] no se pudo leer ${NAMES_FILE}: ${err.code || err.message}`);
+    return map;
+  }
+  if (!st.isFile() || (typeof process.getuid === "function" && st.uid !== process.getuid())) {
+    console.warn(`[pixel-factory] ${NAMES_FILE} no es un fichero propio: se ignoran los alias`);
+    return map;
+  }
+  const parsed = safeJsonParse(fs.readFileSync(NAMES_FILE, "utf8"));
+  if (!parsed.ok || !parsed.value || typeof parsed.value !== "object") {
+    console.warn(`[pixel-factory] ${NAMES_FILE} no es JSON válido: se ignoran los alias`);
+    return map;
+  }
+  for (const [k, v] of Object.entries(parsed.value).slice(-MAX_ALIASES)) {
+    const name = clip(oneLine(v), 40);
+    if (ALIAS_KEY_RE.test(k) && name) map.set(k, name);
+  }
+  return map;
+}
+
 function createFactory(o, token) {
   const F = {
     agents: new Map(),
@@ -383,7 +413,14 @@ function createFactory(o, token) {
     clients: new Set(),
     pending: new Map(),
     rate: new Map(),
+    aliases: loadAliases(o.demo),
     seq: 0,
+  };
+  F.saveAliases = () => {
+    if (o.demo) return;
+    while (F.aliases.size > MAX_ALIASES) F.aliases.delete(F.aliases.keys().next().value);
+    fs.writeFileSync(NAMES_FILE, JSON.stringify(Object.fromEntries(F.aliases), null, 2), { mode: 0o600 });
+    fs.chmodSync(NAMES_FILE, 0o600);
   };
 
   F.broadcast = (ev) => {
@@ -407,6 +444,11 @@ function createFactory(o, token) {
     if (!a) {
       a = { agentId: id, name: id, zone: "assembly", role: "", avatar: "worker", state: "idle", currentTask: "", tool: "", toolDetail: "", message: "", xp: 0 };
       F.agents.set(id, a);
+    }
+    if (fields.name != null) {
+      // baseName is what the log says; a panel alias, when set, is what everyone sees.
+      a.baseName = fields.name;
+      if (F.aliases.has(id)) fields = { ...fields, name: F.aliases.get(id) };
     }
     const { toAgentId, packageLabel, ...persist } = fields;
     Object.assign(a, persist);
@@ -467,7 +509,7 @@ function createTailer(o, F) {
   function humanPrompt(f, silent) {
     F.upsert(
       f.agentId,
-      { state: "thinking", currentTask: f.kind === "main" ? "Recibiendo nueva orden de producción" : "Recibiendo encargo del jefe", tool: "", toolDetail: "", message: "" },
+      { state: "thinking", currentTask: f.kind === "main" ? "Leyendo tu mensaje" : "Leyendo el encargo", tool: "", toolDetail: "", message: "" },
       { silent },
     );
   }
@@ -512,10 +554,22 @@ function createTailer(o, F) {
     if (!obj || typeof obj !== "object") return;
     if (typeof obj.cwd === "string" && obj.cwd && f.cwd !== obj.cwd) {
       f.cwd = obj.cwd;
-      if (f.kind === "main") F.upsert(f.agentId, { name: `${clip(path.basename(obj.cwd), 16)} #${f.sessionId.slice(0, 4)}` }, { silent: true });
+      if (f.kind === "main") {
+        const dir = path.basename(obj.cwd);
+        const fields = { role: `Sesión principal · ${clip(dir, 30)}` };
+        if (!f.title) fields.name = `${clip(dir, 16)} #${f.sessionId.slice(0, 4)}`;
+        F.upsert(f.agentId, fields, { silent: true });
+      }
     }
-    if (obj.type === "ai-title" && f.kind === "main" && typeof obj.aiTitle === "string") {
-      F.upsert(f.agentId, { role: clip(oneLine(obj.aiTitle), 60) }, { silent });
+    // The session name (agent-name, also set by /rename) wins over the automatic ai-title.
+    if ((obj.type === "agent-name" || obj.type === "ai-title") && f.kind === "main") {
+      const isName = obj.type === "agent-name";
+      const title = clip(oneLine(isName ? obj.agentName : obj.aiTitle), 40);
+      if (title && (isName || !f.titleFromName) && title !== f.title) {
+        if (isName) f.titleFromName = true;
+        f.title = title;
+        F.upsert(f.agentId, { name: title }, { silent });
+      }
       return;
     }
     if (obj.isMeta) return;
@@ -553,7 +607,7 @@ function createTailer(o, F) {
           sawTool = true;
           onToolUse(f, b, silent);
         } else if ((b.type === "thinking" || b.type === "redacted_thinking") && !sawTool) {
-          F.upsert(f.agentId, { state: "thinking", currentTask: "Analizando planos", tool: "", toolDetail: "" }, { silent });
+          F.upsert(f.agentId, { state: "thinking", currentTask: "Pensando el siguiente paso", tool: "", toolDetail: "" }, { silent });
         } else if (b.type === "text" && msg.stop_reason === "end_turn") {
           if (f.kind === "sub") {
             F.upsert(f.agentId, { message: clip(oneLine(b.text), 140) }, { silent: true });
@@ -561,7 +615,7 @@ function createTailer(o, F) {
           } else {
             F.upsert(
               f.agentId,
-              { state: "completed", currentTask: "Turno terminado: esperando al jefe", tool: "", toolDetail: "", message: clip(oneLine(b.text), 140), xp: xpOf(f.agentId) + 10 },
+              { state: "completed", currentTask: "Esperando tu respuesta", tool: "", toolDetail: "", message: clip(oneLine(b.text), 140), xp: xpOf(f.agentId) + 10 },
               { silent },
             );
           }
@@ -627,7 +681,7 @@ function createTailer(o, F) {
     if (!st) return;
     Object.assign(f, {
       offset: st.size, partialBuf: Buffer.alloc(0), cwd: "", tasks: [], taskByToolUse: new Map(), taskById: new Map(),
-      finishedEmitted: false, badLines: 0, mtimeMs: st.mtimeMs, metaMtime: 0,
+      finishedEmitted: false, badLines: 0, mtimeMs: st.mtimeMs, metaMtime: 0, title: "", titleFromName: false,
     });
     files.set(f.path, f);
     if (f.kind === "main") {
@@ -947,11 +1001,24 @@ function startServer(o, F, tailer, token) {
 
   function handleCommand(body) {
     const kind = body.kind;
-    if (!["command", "approve", "deny", "stop", "answer"].includes(kind)) throw new HttpError(400, "kind debe ser command, approve, deny, stop o answer");
+    if (!["command", "approve", "deny", "stop", "answer", "rename"].includes(kind)) {
+      throw new HttpError(400, "kind debe ser command, approve, deny, stop, answer o rename");
+    }
     const agentId = clip(body.agentId, 80);
     const a = F.agents.get(agentId);
     if (!a) throw new HttpError(404, "Operador desconocido");
     const text = typeof body.text === "string" ? body.text.trim() : "";
+    if (kind === "rename") {
+      // A local alias for the factory only: the Claude Code session keeps its own name.
+      if (!ALIAS_KEY_RE.test(agentId)) throw new HttpError(400, "Este operador no admite alias");
+      const name = clip(oneLine(text), 40);
+      if (name) F.aliases.set(agentId, name);
+      else F.aliases.delete(agentId);
+      F.saveAliases();
+      // Pass the log name: upsert keeps it as baseName and shows the alias on top when there is one.
+      F.upsert(agentId, { name: a.baseName || a.name || agentId });
+      return { ok: true, message: name ? `Ahora se llama «${name}» en la fábrica` : "Nombre original restaurado" };
+    }
     if (kind === "command" && (!text || text.length > 2000)) throw new HttpError(400, "La orden debe tener entre 1 y 2000 caracteres");
     const m = F.meta.get(agentId);
     if (o.demo || !m) {
