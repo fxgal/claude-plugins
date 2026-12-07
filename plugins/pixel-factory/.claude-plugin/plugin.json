@@ -1,6 +1,6 @@
 {
   "name": "pixel-factory",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Bandeja de trabajo para tus sesiones de Claude Code con piel de fábrica pixel art: qué sesión te necesita y desde cuándo, estado de CI y review de sus PRs, métricas del día, atajos de teclado y avisos de escritorio, con órdenes, aprobaciones y respuestas desde el navegador.",
   "author": { "name": "fxgal" },
   "repository": "https://github.com/fxgal/claude-plugins",

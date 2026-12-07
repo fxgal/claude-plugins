@@ -2291,6 +2291,9 @@ async function getTranscript(token, agentId, after, signal) {
 
 const STATS_POLL_MS = 30000;
 const NOTIFY_KEY = "pixel-factory-notify";
+// Text size of the bottom panel (HOY, session, controls); the plant and the table keep their own zoom.
+const DOCK_SCALE_KEY = "pixel-factory-text-size";
+const DOCK_SCALES = [0.8, 0.9, 1, 1.1, 1.25, 1.4, 1.6];
 const STAT_FIELDS = ["agentMs", "sessions", "turns", "prs", "waitedMs", "responses", "medianMs", "p75Ms", "dismissed"];
 
 /** Today's totals from the bridge (numbers only); { unavailable: true } when it keeps none (demo). */
@@ -2526,6 +2529,17 @@ export default function PixelFactory() {
   const trxLastRef = useRef(0);
   const logBoxRef = useRef(null);
   const logStickRef = useRef(true);
+  const dockRef = useRef(null);
+  const [dockBox, setDockBox] = useState({ w: 0, h: 0 });
+  const [dockScale, setDockScale] = useState(() => {
+    try {
+      const v = typeof window !== "undefined" ? Number(window.localStorage.getItem(DOCK_SCALE_KEY)) : 1;
+      return DOCK_SCALES.indexOf(v) >= 0 ? v : 1;
+    } catch (err) {
+      console.warn("pixel-factory: text size preference unreadable", err);
+      return 1;
+    }
+  });
 
   if (!engineRef.current) {
     engineRef.current = createEngine({
@@ -2555,6 +2569,22 @@ export default function PixelFactory() {
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
+  useEffect(() => {
+    const el = dockRef.current;
+    if (!el) return undefined;
+    const measure = () => setDockBox({ w: el.clientWidth, h: el.clientHeight });
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DOCK_SCALE_KEY, String(dockScale));
+    } catch (err) {
+      console.warn("pixel-factory: text size preference not saved", err);
+    }
+  }, [dockScale]);
   const isLive = mode === "live" || mode === "reconnecting" || mode === "connecting";
   const canCommand = mode === "live";
   const narrow = stageW < 900;
@@ -3773,15 +3803,48 @@ export default function PixelFactory() {
   // The factory takes the top of the screen at its natural aspect (capped); the panel below gets the rest.
   const stageH = Math.max(narrow ? 200 : 240, engine.fittedHeight(stageW, Math.round(viewH * (narrow ? 0.5 : 0.58))));
   const leftCol = h("div", { key: "left", style: { display: "flex", flexDirection: "column", gap: 8, minHeight: 0, minWidth: 0 } }, statsPanel, questPanel);
-  const dock = h(
+  // The bottom panel is laid out at 1/scale of its box and zoomed back up: text grows and the panels keep filling it.
+  // Past the minimum grid width it scrolls instead of squeezing the session column.
+  const dz = dockScale;
+  const dockI = DOCK_SCALES.indexOf(dz);
+  const stepDock = (d) => setDockScale(DOCK_SCALES[clamp((dockI < 0 ? DOCK_SCALES.indexOf(1) : dockI) + d, 0, DOCK_SCALES.length - 1)]);
+  const textSize = h(
     "div",
     {
-      style: narrow
-        ? { flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8, padding: 8 }
-        : { flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "300px minmax(0,1fr) 380px", gap: 8, padding: 8 },
+      style: {
+        display: "flex", justifyContent: "flex-end", alignItems: "center", gap: 6, padding: "3px 8px", background: "#11141a",
+        borderBottom: "2px solid #0b0d10", flex: "0 0 auto",
+      },
+    },
+    h("span", { style: { color: "#64748b", fontSize: 10, letterSpacing: 1 } }, "TEXTO DEL PANEL"),
+    h("button", { style: btnStyle("#cbd5e1", dockI === 0), disabled: dockI === 0, onClick: () => stepDock(-1), title: "Letra más pequeña" }, "A−"),
+    h(
+      "button",
+      { style: btnStyle(dz === 1 ? "#64748b" : "#fbbf24"), onClick: () => setDockScale(1), title: "Volver al tamaño normal" },
+      Math.round(dz * 100) + " %",
+    ),
+    h(
+      "button",
+      { style: btnStyle("#cbd5e1", dockI === DOCK_SCALES.length - 1), disabled: dockI === DOCK_SCALES.length - 1, onClick: () => stepDock(1), title: "Letra más grande" },
+      "A+",
+    ),
+  );
+  const dockInner = h(
+    "div",
+    {
+      style: Object.assign(
+        { zoom: dz, boxSizing: "border-box", gap: 8, padding: 8 },
+        narrow
+          ? { display: "flex", flexDirection: "column", width: dockBox.w ? dockBox.w / dz : "100%" }
+          : {
+              display: "grid", gridTemplateColumns: "300px minmax(0,1fr) 380px",
+              width: dockBox.w ? Math.max(dockBox.w / dz, 900) : "100%", height: dockBox.h ? Math.max(dockBox.h / dz, 280) : "100%",
+            },
+      ),
     },
     narrow ? [h("div", { key: "s" }, sessionPanel), h("div", { key: "c" }, controlPanel), leftCol] : [leftCol, h("div", { key: "s", style: { display: "flex", minHeight: 0, minWidth: 0 } }, sessionPanel), h("div", { key: "c", style: { display: "flex", minHeight: 0, minWidth: 0 } }, controlPanel)],
   );
+  const dock = h("div", { ref: dockRef, style: { flex: 1, minHeight: 0, overflow: "auto" } }, dockInner);
 
   return h(
     "div",
@@ -3809,6 +3872,7 @@ export default function PixelFactory() {
         : null,
       controls,
     ),
+    textSize,
     dock,
     helpBox,
   );

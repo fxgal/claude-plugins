@@ -115,6 +115,10 @@ tabla a la vista la planta deja de pintarse. Debajo, a todo el ancho, tres colum
    y el log de la sesión.
 3. **CONTROL LOCAL**: tarjetas de permiso, de pregunta y de pregunta en texto, los botones y el campo de órdenes.
 
+La planta tiene su propio zoom (−, +, AJUSTAR, Ctrl o ⌘ + rueda) y se arrastra para moverla. El panel inferior tiene
+aparte **TEXTO DEL PANEL** (A−, 100 %, A+): agranda o reduce la letra de las tres columnas del 80 % al 160 %, sin tocar
+la planta, y el navegador lo recuerda. Si a ese tamaño no caben las columnas, el panel se desplaza en vez de apretarlas.
+
 **Métricas del día (HOY, solo LIVE):** el bridge lee todos los logs de sesiones principales escritos hoy, se vean o no
 en la fábrica, y cuenta:
 - **Trabajo de agentes:** la suma de cada turno, de tu mensaje al final de la respuesta, y en cuántas sesiones.

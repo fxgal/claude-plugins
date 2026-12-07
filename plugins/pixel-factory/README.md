@@ -11,7 +11,8 @@ Cada sesión lleva delante su ticket (sacado de la rama o de su PR), con enlace 
 de review. Hay vista de planta y de tabla, atajos de teclado (`j`/`k`, `n` para la siguiente que te espera, `e` para
 marcarla como hecha), avisos de escritorio cuando una sesión te necesita y no miras, y un panel HOY con el trabajo de
 los agentes, cuánto te esperaron y cuánto tardas en responder. Debajo, el registro de cada sesión muestra su log real
-(tus prompts, el texto de Claude y cada herramienta), sus tareas y sus procesos en segundo plano.
+(tus prompts, el texto de Claude y cada herramienta), sus tareas y sus procesos en segundo plano. La planta tiene su
+zoom y el panel inferior su propio tamaño de letra (A− / A+).
 
 ## Instalación
 
