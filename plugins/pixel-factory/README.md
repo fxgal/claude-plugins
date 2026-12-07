@@ -3,7 +3,8 @@
 Visualiza la sesión principal y los subagentes de Claude Code como una fábrica pixel art: cada agente es un operador
 en su zona (laboratorio, ensamblaje o control de calidad), cada herramienta cambia su animación y cada delegación
 envía un paquete por la cinta. Las sesiones cambian de zona según lo que hacen: editan en ensamblaje, prueban en
-control de calidad y leen o esperan en el laboratorio. Debajo, el registro de cada sesión muestra su log real (tus prompts, el texto de
+control de calidad y leen o esperan en el laboratorio. Cada operador lleva delante su ticket (sacado de la rama o de
+su PR), con enlaces al ticket y a sus PRs. Debajo, el registro de cada sesión muestra su log real (tus prompts, el texto de
 Claude y cada herramienta), sus tareas y sus procesos en segundo plano.
 
 ## Instalación

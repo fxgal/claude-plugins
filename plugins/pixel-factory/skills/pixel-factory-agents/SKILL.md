@@ -59,6 +59,16 @@ solo vale para esa ejecución). La página pasa a **LIVE** y muestra cada sesió
 un operador y cada subagente como un robot en su zona. Cada herramienta cambia el estado y la tarea; lanzar un
 subagente envía un paquete por la cinta.
 
+**Ticket y PRs:**
+- **Ticket:** el nombre de cada operador empieza por su ticket (`E-1234 · nombre`), y sus subagentes heredan el de la
+  sesión. Se busca en este orden:
+  1. la última rama de la sesión que nombre un ticket (`usuario/e-1234-…`, `E-1234`), aunque ahora esté en `main`;
+  2. el título o la rama de su última PR (`[E-1234] fix: …`), consultados con `gh`;
+  3. si el nombre de la sesión menciona una PR («PR #21280 de …»), esa PR, consultada con `gh` desde la carpeta de la
+     sesión.
+- **PRs:** cada PR que Claude Code enlaza a la sesión (entradas `pr-link` del log) aparece, con el ticket, como enlace
+  en la cabecera del registro.
+
 **Zonas:**
 - **Sesiones:** se mueven según lo que hacen.
   - **Línea de ensamblaje:** mientras editan (`Edit`, `Write`…) o construyen (commit, push, install, build, generate).
@@ -80,6 +90,8 @@ Opciones útiles:
 | `--port <n>` | Otro puerto (por defecto 4321; el artifact solo detecta el 4321) |
 | `--demo` | Reproduce `assets/example-events.json` en bucle, sin leer logs |
 | `--ttl-hours <n>` | Se apaga solo (por defecto 8 h) |
+| `--ticket-url <plantilla>` | Enlace de cada ticket, con `{id}` (p. ej. `https://linear.app/<workspace>/issue/{id}`). También vale la variable `PIXEL_FACTORY_TICKET_URL`, que se puede fijar en el `env` de `~/.claude/settings.json`. Sin ella, el ticket sale sin enlace |
+| `--no-gh` | No usa `gh` para buscar el ticket de una PR |
 | `--export eventos.json --out fabrica.html [--include-text]` | HTML autónomo con los eventos dentro, sin red, para compartir o publicar como artifact HTML. Quita el campo `message` salvo `--include-text` y aborta si detecta algo con forma de secreto |
 
 Para parar: `Ctrl+C` (borra `~/.claude/pixel-factory/bridge.json` y las colas).
@@ -205,7 +217,9 @@ Cada evento es un objeto; solo `agentId` es obligatorio. Los campos ausentes con
 
 Opcionales que la plantilla también entiende: `avatar` (`robot` · `human` · `scientist` · `worker`), `tasks`
 (`[{label, status: "done"|"doing"|"todo"}]`, la tira de tareas), `background` (`[{label, kind, since}]`, hasta 10
-procesos en segundo plano; `[]` los quita), `questionText` y `options` (en replay, una pregunta en texto con sus
+procesos en segundo plano; `[]` los quita), `ticket` (`E-1234`; el nombre pasa a empezar por él), `ticketUrl` y
+`prs` (`[{number, url, repo}]`, hasta 5; solo URLs `https`), que salen como enlaces en la cabecera del registro,
+`questionText` y `options` (en replay, una pregunta en texto con sus
 opciones, junto a `state: "approval_needed"`), `packageLabel` (rótulo del paquete en la cinta),
 `packageRoute` (`in` · `out`: un paquete que entra por el extremo izquierdo de la cinta hacia el operador o sale de
 él por el extremo derecho, a expedición, sin cambiar su estado), `xpDelta` (suma en vez de fijar), `removed: true`
@@ -252,5 +266,8 @@ El bridge y el hook juntos pueden hacer que Claude ejecute cosas, así que todo 
   ficheros ni salidas de herramientas.
 - El texto de la sesión (tus prompts y las respuestas de Claude) solo se sirve, redactado, por `GET /transcript` con
   token, para el panel local; vive en memoria y desaparece al retirar el operador o parar el bridge.
+- Ticket y PRs: la rama (`gitBranch`) y las entradas `pr-link` vienen del propio log. Solo cuando no bastan, el bridge
+  ejecuta `gh pr view` (sin shell, de uno en uno, 10 s de límite, una vez por PR) para leer el título y la rama de la
+  PR; `--no-gh` lo desactiva. Ticket, enlaces y PRs no entran en `--export`. El panel solo enlaza URLs `https`.
 - La respuesta a una pregunta en texto va firmada con HMAC, ligada al `requestId` y al hash de la pregunta, y es de un
   solo uso; llega a Claude como continuación del turno por el canal autenticado del propio usuario.

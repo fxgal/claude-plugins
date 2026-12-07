@@ -60,6 +60,17 @@ function clip(v, n) {
   const s = typeof v === "string" ? v : typeof v === "number" || typeof v === "boolean" ? String(v) : "";
   return s.length > n ? s.slice(0, n - 1) + "…" : s;
 }
+/** An absolute https URL without credentials, or "" (event data must never become a javascript: or http: link). */
+function safeHttpsUrl(v) {
+  if (typeof v !== "string" || v.length > 400) return "";
+  try {
+    const u = new URL(v);
+    return u.protocol === "https:" && !u.username && !u.password ? u.href : "";
+  } catch (err) {
+    console.warn("pixel-factory: URL descartada", err);
+    return "";
+  }
+}
 function clamp(v, a, b) {
   return v < a ? a : v > b ? b : v;
 }
@@ -385,7 +396,7 @@ function newAgent(id, order) {
   return {
     id, order, name: id, role: "", zone: "assembly", zoneRaw: "", explicitZone: false, avatar: null,
     state: "idle", currentTask: "", tool: "", toolDetail: "", message: "", xp: 0, tasks: null, history: [],
-    approval: null, stateSince: -99, lastEventAt: 0, completedAt: -99, receivedAt: -99, xpGain: 0,
+    ticket: "", ticketUrl: "", prs: [], approval: null, stateSince: -99, lastEventAt: 0, completedAt: -99, receivedAt: -99, xpGain: 0,
     events: 0, variant: hashStr(id), vx: null,
   };
 }
@@ -518,6 +529,17 @@ function applyEvent(world, raw, now, animate) {
       .slice(0, 10)
       .filter((b) => b && typeof b === "object")
       .map((b) => ({ label: clip(b.label, 60) || "proceso", kind: clip(b.kind, 20), since: typeof b.since === "number" ? b.since : 0 }));
+  }
+  if ("ticket" in raw) {
+    const t = clip(raw.ticket, 20);
+    a.ticket = /^[A-Za-z]{1,5}-\d{1,6}$/.test(t) ? t.toUpperCase() : "";
+  }
+  if ("ticketUrl" in raw) a.ticketUrl = safeHttpsUrl(raw.ticketUrl);
+  if (Array.isArray(raw.prs)) {
+    a.prs = raw.prs
+      .slice(-5)
+      .filter((p) => p && typeof p === "object" && Number.isInteger(p.number))
+      .map((p) => ({ number: p.number, url: /\/pull\/\d+$/.test(String(p.url || "")) ? safeHttpsUrl(p.url) : "", repo: clip(p.repo, 80) }));
   }
   if (Array.isArray(raw.tasks)) {
     a.tasks = raw.tasks
@@ -2258,6 +2280,13 @@ function btnStyle(color, disabled, big) {
     cursor: disabled ? "not-allowed" : "pointer", textTransform: "uppercase", borderRadius: 3,
   };
 }
+/** A ticket or PR chip: a link that opens in a new tab when there is a safe URL, plain text otherwise. */
+function refLink(key, label, url, color, title) {
+  const style = { border: "1px solid " + color, color, padding: "1px 6px", fontWeight: 800, textDecoration: "none", background: "#0b0d10" };
+  return url
+    ? h("a", { key, href: url, target: "_blank", rel: "noopener noreferrer", title: title + " (se abre en otra pestaña)", style }, label + " ↗")
+    : h("span", { key, title, style }, label);
+}
 function bigBtn(color, active) {
   return {
     width: 56, height: 48, background: color, color: "#fff", border: "3px solid #0b0d10", borderRadius: 4,
@@ -3046,6 +3075,17 @@ export default function PixelFactory() {
           h("span", { style: { color: zone.color, fontWeight: 800 } }, zone.label),
           h("span", { style: { color: "#94a3b8" } }, "· " + (agent.role || "Operador de línea") + " · " + AVATAR_LABEL[agentKind(agent)]),
         ),
+        agent.ticket || (agent.prs && agent.prs.length)
+          ? h(
+              "div",
+              { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", fontSize: 11 } },
+              agent.ticket ? refLink("ticket", "🎫 " + agent.ticket, agent.ticketUrl, "#a78bfa", "Ticket " + agent.ticket) : null,
+              (agent.prs || [])
+                .slice()
+                .reverse()
+                .map((p) => refLink("pr" + p.number, "⑂ PR #" + p.number, p.url, "#4ade80", (p.repo ? p.repo + " " : "") + "PR #" + p.number)),
+            )
+          : null,
         h(
           "div",
           { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 11, minWidth: 0 } },

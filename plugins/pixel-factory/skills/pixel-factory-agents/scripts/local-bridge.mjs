@@ -19,6 +19,7 @@ import os from "node:os";
 import readline from "node:readline";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { execFile } from "node:child_process";
 
 const SKILL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TEMPLATE_PATH = path.join(SKILL_DIR, "assets", "factory-template.jsx");
@@ -59,6 +60,9 @@ Opciones:
   --project <texto>       Solo proyectos cuya carpeta contenga este texto
   --since-minutes <n>     Sesiones modificadas en los últimos n minutos (por defecto 60)
   --keep-done-minutes <n> Minutos que un subagente terminado sigue en planta (por defecto 15)
+  --ticket-url <plantilla> Enlace de cada ticket, con {id} (p. ej. https://linear.app/<workspace>/issue/{id});
+                          también PIXEL_FACTORY_TICKET_URL. Sin ella el ticket sale sin enlace
+  --no-gh                 No consulta el título de las PRs con gh para encontrar su ticket
   --ttl-hours <n>         Apaga el bridge tras n horas (por defecto 8)
   --demo                  Reproduce assets/example-events.json en bucle (sin leer logs)
   --force                 Arranca aunque bridge.json apunte a otro bridge vivo
@@ -314,6 +318,26 @@ const QA_CMD_RE =
   /\b(test|tests|jest|vitest|pytest|playwright|cypress|e2e|mocha|coverage|tsc|typecheck|type-check|lint|eslint|biome|ruff|mypy|pyright|check|checks|format:check)\b/;
 const BUILD_CMD_RE =
   /\b(git\s+(commit|push|merge|rebase|cherry-pick|apply|am)|(pnpm|npm|yarn|bun)\s+(install|add|i|ci)|build|codegen|generate|migrate|patch)\b|\bsed\s+-i\b/;
+/** A ticket id such as E-1234 from a branch segment ("user/e-1234-fix", "E-1234"); "" when none. */
+function ticketFromBranch(branch) {
+  for (const seg of String(branch || "").split("/").reverse()) {
+    const m = /^([a-z]{1,5})-(\d{1,6})(?:[-_.].*)?$/i.exec(seg);
+    if (m) return `${m[1].toUpperCase()}-${m[2]}`;
+  }
+  return "";
+}
+/** The ticket a PR title opens with: "[E-1234] fix(...)" or "E-1234: ...". */
+function ticketFromTitle(title) {
+  const m = /^\s*\[?([A-Z]{1,5}-\d{1,6})\b/.exec(String(title || ""));
+  return m ? m[1] : "";
+}
+const PR_URL_RE = /^https:\/\/[a-z0-9.-]+\/[\w.-]+\/[\w.-]+\/pull\/\d{1,9}$/i;
+/** Prefixes the ticket to a display name unless it already starts with it. */
+function withTicket(name, ticket) {
+  const n = String(name || "");
+  if (!ticket || !n || n.toUpperCase().startsWith(ticket.toUpperCase())) return n;
+  return `${ticket} · ${n}`;
+}
 /** Which zone a main session's tool call belongs to; null when it says nothing (the station stays where it is). */
 function activityZone(name, input) {
   switch (name) {
@@ -603,10 +627,12 @@ function createFactory(o, token) {
       a = { agentId: id, name: id, zone: "assembly", role: "", avatar: "worker", state: "idle", currentTask: "", tool: "", toolDetail: "", message: "", xp: 0 };
       F.agents.set(id, a);
     }
-    if (fields.name != null) {
-      // baseName is what the log says; a panel alias, when set, is what everyone sees.
-      a.baseName = fields.name;
-      if (F.aliases.has(id)) fields = { ...fields, name: F.aliases.get(id) };
+    if (fields.name != null || fields.ticket !== undefined) {
+      // baseName is what the log says; a panel alias, when set, is what everyone sees. Either way the ticket goes first.
+      if (fields.name != null) a.baseName = fields.name;
+      const ticket = fields.ticket !== undefined ? fields.ticket : a.ticket;
+      const base = F.aliases.has(id) ? F.aliases.get(id) : a.baseName != null ? a.baseName : a.name;
+      fields = { ...fields, name: withTicket(base, ticket) };
     }
     // Package fields describe a one-off movement on the belt, not the operator's state.
     const { toAgentId, packageLabel, packageRoute, ...persist } = fields;
@@ -796,6 +822,84 @@ function createTailer(o, F) {
       F.upsert(f.agentId, { zone: want }, { silent });
     }
   }
+  /**
+   * Ticket and PRs of a main session. The ticket comes from the git branch (latest one that names a ticket) or, when
+   * no branch did, from the title of its latest PR (looked up with gh). Subagents carry their session's ticket.
+   */
+  const ticketUrlFor = (t) => (t && o.ticketUrl ? o.ticketUrl.replace("{id}", encodeURIComponent(t)) : "");
+  function setTicket(f, ticket, silent) {
+    if (!ticket || f.ticket === ticket) return;
+    f.ticket = ticket;
+    const fields = { ticket, ticketUrl: ticketUrlFor(ticket) };
+    for (const g of files.values()) {
+      if (g.sessionId === f.sessionId && F.agents.has(g.agentId)) F.upsert(g.agentId, fields, { silent });
+    }
+  }
+  function addPr(f, obj, silent) {
+    const url = typeof obj.prUrl === "string" ? obj.prUrl : "";
+    const number = Number(obj.prNumber);
+    if (!PR_URL_RE.test(url) || !Number.isInteger(number)) return;
+    if (f.prs.length && f.prs[f.prs.length - 1].url === url) return;
+    f.prs = f.prs.filter((p) => p.url !== url).concat({ number, url, repo: clip(obj.prRepository, 80) }).slice(-5);
+    F.upsert(f.agentId, { prs: f.prs.map((p) => ({ ...p })) }, { silent });
+    if (!f.branchTicket) lookupPrTicket(f, url);
+  }
+  const prTickets = new Map();
+  let ghQueue = Promise.resolve();
+  let ghMissing = false;
+  /** `gh pr view <ref>` (one call at a time, 10 s each): {title, headRefName, url, number} or null. */
+  function ghPrView(ref, cwd) {
+    if (!o.gh || ghMissing) return Promise.resolve(null);
+    const run = () =>
+      new Promise((resolve) => {
+        const opts = { timeout: 10000, maxBuffer: 256 * 1024, ...(cwd ? { cwd } : {}) };
+        execFile("gh", ["pr", "view", String(ref), "--json", "title,headRefName,url,number"], opts, (err, stdout) => {
+          if (err) {
+            if (err.code === "ENOENT") ghMissing = true;
+            else console.warn(`[pixel-factory] gh no pudo leer la PR ${ref}: ${oneLine(err.message).slice(0, 120)}`);
+            resolve(null);
+            return;
+          }
+          const parsed = safeJsonParse(stdout);
+          resolve(parsed.ok && parsed.value && typeof parsed.value === "object" ? parsed.value : null);
+        });
+      });
+    const p = ghQueue.then(run);
+    ghQueue = p.then(() => undefined);
+    return p;
+  }
+  const prTicket = (pr) => (pr ? ticketFromBranch(pr.headRefName) || ticketFromTitle(pr.title) : "");
+  /** Only for sessions whose branch never named a ticket: the ticket of their latest PR, cached per PR. */
+  function lookupPrTicket(f, url) {
+    const apply = (t) => {
+      if (t && !f.branchTicket && f.prs.length && f.prs[f.prs.length - 1].url === url) setTicket(f, t, false);
+    };
+    if (prTickets.has(url)) {
+      apply(prTickets.get(url));
+      return;
+    }
+    prTickets.set(url, "");
+    ghPrView(url).then((pr) => {
+      const t = prTicket(pr);
+      prTickets.set(url, t);
+      apply(t);
+    });
+  }
+  /**
+   * Sessions that review someone else's PR have no pr-link and sit on main, but their name says «PR #21280 …»:
+   * look that PR up from the session's folder (gh resolves the repo there) for its link and ticket.
+   */
+  function lookupTitlePr(f) {
+    const m = /\bPR\s*#?\s*(\d{1,7})\b/i.exec(f.title || "");
+    if (!m || f.prs.length || f.branchTicket || !f.cwd || f.titlePrTried === m[1]) return;
+    f.titlePrTried = m[1];
+    ghPrView(m[1], f.cwd).then((pr) => {
+      if (!pr || f.prs.length || !PR_URL_RE.test(String(pr.url || "")) || Number(pr.number) !== Number(m[1])) return;
+      f.prs = [{ number: Number(pr.number), url: pr.url, repo: clip(pr.url.split("/").slice(3, 5).join("/"), 80) }];
+      F.upsert(f.agentId, { prs: f.prs.map((p) => ({ ...p })) });
+      if (!f.branchTicket) setTicket(f, prTicket(pr), false);
+    });
+  }
   /** A pending text question is over once the session moves on (a new prompt in the terminal, a tool call). */
   function cancelTextQuestion(f, silent) {
     if (silent || f.kind !== "main") return;
@@ -891,6 +995,7 @@ function createTailer(o, F) {
         const fields = { role: `Sesión principal · ${clip(dir, 30)}` };
         if (!f.title) fields.name = `${clip(dir, 16)} #${f.sessionId.slice(0, 4)}`;
         F.upsert(f.agentId, fields, { silent: true });
+        lookupTitlePr(f);
       }
     }
     // The session name (agent-name, also set by /rename) wins over the automatic ai-title.
@@ -901,10 +1006,25 @@ function createTailer(o, F) {
         if (isName) f.titleFromName = true;
         f.title = title;
         F.upsert(f.agentId, { name: title }, { silent });
+        lookupTitlePr(f);
       }
       return;
     }
     f.lineTs = tsOf(obj);
+    if (f.kind === "main") {
+      if (typeof obj.gitBranch === "string" && obj.gitBranch && obj.gitBranch !== f.branch) {
+        f.branch = obj.gitBranch;
+        const t = ticketFromBranch(obj.gitBranch);
+        if (t) {
+          f.branchTicket = t;
+          setTicket(f, t, silent);
+        }
+      }
+      if (obj.type === "pr-link") {
+        addPr(f, obj, silent);
+        return;
+      }
+    }
     if (obj.type === "attachment" && obj.attachment && obj.attachment.type === "skill_listing") {
       F.applySkillListing(f.agentId, obj.attachment);
       return;
@@ -1046,6 +1166,7 @@ function createTailer(o, F) {
     Object.assign(f, {
       offset: st.size, partialBuf: Buffer.alloc(0), cwd: "", tasks: [], taskByToolUse: new Map(), taskById: new Map(), shipByToolUse: new Map(),
       bg: new Map(), pendingBg: new Map(), killByToolUse: new Map(), lineTs: Date.now(), zoneVotes: [], zoneCand: null,
+      branch: "", branchTicket: "", ticket: "", prs: [], titlePrTried: "",
       finishedEmitted: false, badLines: 0, mtimeMs: st.mtimeMs, metaMtime: 0, title: "", titleFromName: false,
     });
     files.set(f.path, f);
@@ -1055,6 +1176,11 @@ function createTailer(o, F) {
     } else {
       F.meta.set(f.agentId, { kind: "sub", sessionId: f.sessionId, subId: f.subId, parentId: f.parentId, lastActivity: st.mtimeMs, finished: false });
       F.upsert(f.agentId, { name: `Subagente ${f.subId.slice(0, 6)}`, zone: "assembly", role: "subagente", avatar: "robot", state: "thinking" }, { silent: true });
+      for (const g of files.values()) {
+        if (g.kind === "main" && g.sessionId === f.sessionId && g.ticket) {
+          F.upsert(f.agentId, { ticket: g.ticket, ticketUrl: ticketUrlFor(g.ticket) }, { silent: true });
+        }
+      }
       await checkMeta(f, true);
     }
     const start = Math.max(0, st.size - TAIL_BYTES);
@@ -1715,6 +1841,7 @@ function parseArgs(argv) {
   const o = {
     port: 4321, projectsDir: path.join(os.homedir(), ".claude", "projects"), project: "", sinceMinutes: 60, keepDoneMinutes: 15,
     ttlHours: 8, demo: false, force: false, exportFile: null, out: null, includeText: false, help: false,
+    ticketUrl: process.env.PIXEL_FACTORY_TICKET_URL || "", gh: true,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -1736,9 +1863,14 @@ function parseArgs(argv) {
       case "--export": o.exportFile = next(); break;
       case "--out": o.out = next(); break;
       case "--include-text": o.includeText = true; break;
+      case "--ticket-url": o.ticketUrl = next(); break;
+      case "--no-gh": o.gh = false; break;
       case "--help": case "-h": o.help = true; break;
       default: throw new UsageError(`Opción desconocida: ${a}`);
     }
+  }
+  if (o.ticketUrl && !/^https:\/\/[^\s{}]+\{id\}[^\s{}]*$/.test(o.ticketUrl)) {
+    throw new UsageError("--ticket-url debe empezar por https:// y contener {id} una vez");
   }
   return o;
 }

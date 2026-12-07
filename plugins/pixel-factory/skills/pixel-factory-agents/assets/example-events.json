@@ -67,7 +67,10 @@
     "state": "idle",
     "currentTask": "En espera",
     "xp": 20,
-    "message": ""
+    "message": "",
+    "ticket": "DEMO-42",
+    "ticketUrl": "https://example.com/issue/DEMO-42",
+    "prs": [{ "number": 7, "url": "https://github.com/example/factory/pull/7", "repo": "example/factory" }]
   },
   {
     "t": 1.6,
