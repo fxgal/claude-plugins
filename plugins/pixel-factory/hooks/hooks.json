@@ -65,7 +65,7 @@
           {
             "type": "command",
             "command": "[ ! -f \"$HOME/.claude/pixel-factory/bridge.json\" ] || node \"${CLAUDE_PLUGIN_ROOT}/skills/pixel-factory-agents/scripts/hook.mjs\"",
-            "timeout": 5
+            "timeout": 60
           }
         ]
       }

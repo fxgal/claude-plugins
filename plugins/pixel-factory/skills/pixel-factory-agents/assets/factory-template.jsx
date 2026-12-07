@@ -13,7 +13,6 @@ const h = React.createElement;
 const MONO = "'JetBrains Mono','SFMono-Regular',Menlo,Consolas,monospace";
 const BRIDGE_PROBE_URL = "http://localhost:4321/health";
 const TOKEN_KEY = "pixel-factory-token";
-const HUD_INSET = 170;
 
 const ZONES = [
   { id: "planning", label: "LABORATORIO & PLANOS", short: "LAB", color: "#4aa3df", dark: "#1d5d8a", tint: "rgba(74,163,223,0.08)" },
@@ -50,7 +49,7 @@ const AVATAR_LABEL = { robot: "Robot industrial", scientist: "Científico de pla
 const CODE_TOKENS = ["</>", "{ }", "api/", "=>", "fn()", "UI", "<code>", "0x1F", "ok()", "[ ]"];
 
 // World layout constants, in world pixels.
-const L = { WALL: 46, HEAD: 20, SLOT_W: 120, SLOT_H: 100, PAD: 14, GAP: 22, BELT_H: 26, PLATE: 30, BOTTOM: 26 };
+const L = { WALL: 46, HEAD: 20, SLOT_W: 120, SLOT_H: 100, PAD: 14, GAP: 22, BELT_H: 26, PLATE: 30, BOTTOM: 26, EMPTY_W: 56 };
 
 /* ------------------------------------------------------------------ utils */
 
@@ -400,6 +399,8 @@ function plateLine(a) {
     const target = /^[~.\w-]*\/\S+$/.test(detail) ? detail.split("/").pop() : detail;
     return a.tool ? a.tool + ": " + target : target;
   }
+  const bg = a.background ? a.background.length : 0;
+  if (bg && (a.state === "idle" || a.state === "completed")) return (a.currentTask || "En espera") + " · " + bg + " en segundo plano";
   return a.currentTask || STATE_INFO[a.state].label.toLowerCase();
 }
 
@@ -442,10 +443,13 @@ function sanitizeApproval(ap) {
   const requestId = clip(ap.requestId, 80);
   if (!requestId) return null;
   const questions = sanitizeQuestions(ap.questions);
+  const isText = ap.kind === "text_question" && typeof ap.text === "string" && ap.text.trim();
   return {
     requestId,
-    kind: ap.kind === "question" && questions.length ? "question" : "permission",
+    kind: isText ? "text_question" : ap.kind === "question" && questions.length ? "question" : "permission",
     questions,
+    text: isText ? ap.text.slice(0, 4000) : "",
+    options: isText && Array.isArray(ap.options) ? ap.options.filter((o) => typeof o === "string" && o.trim()).slice(0, 9).map((o) => clip(o, 80)) : [],
     tool: clip(ap.tool, 80),
     input: typeof ap.input === "string" ? ap.input.slice(0, 20000) : "",
     truncated: Boolean(ap.truncated),
@@ -489,6 +493,12 @@ function applyEvent(world, raw, now, animate) {
   if ("message" in raw) a.message = clip(raw.message, 400);
   if (typeof raw.xp === "number" && Number.isFinite(raw.xp)) a.xp = Math.max(0, Math.round(raw.xp));
   else if (typeof raw.xpDelta === "number" && Number.isFinite(raw.xpDelta)) a.xp = Math.max(0, a.xp + Math.round(raw.xpDelta));
+  if (Array.isArray(raw.background)) {
+    a.background = raw.background
+      .slice(0, 10)
+      .filter((b) => b && typeof b === "object")
+      .map((b) => ({ label: clip(b.label, 60) || "proceso", kind: clip(b.kind, 20), since: typeof b.since === "number" ? b.since : 0 }));
+  }
   if (Array.isArray(raw.tasks)) {
     a.tasks = raw.tasks
       .slice(0, 30)
@@ -582,7 +592,8 @@ function computeLayout(agents) {
   for (const z of ZONES) {
     const list = byZone[z.id];
     const cols = Math.max(1, Math.ceil(list.length / 2));
-    const w = L.PAD * 2 + cols * L.SLOT_W;
+    // An empty zone keeps its place on the belt but shrinks to a narrow strip with a vertical label.
+    const w = list.length ? L.PAD * 2 + cols * L.SLOT_W : L.EMPTY_W;
     zones.push({ id: z.id, label: z.label, color: z.color, dark: z.dark, tint: z.tint, x, w, count: list.length });
     list.forEach((a, i) => {
       const col = Math.floor(i / 2);
@@ -1375,7 +1386,7 @@ function createEngine(cb) {
     world: createWorld(),
     view: { x: 0, y: 0, S: 2 },
     autoFit: true,
-    inset: HUD_INSET,
+    inset: 0,
     canvas: null, g: null, dpr: 1, cssW: 0, cssH: 0,
     replay: { events: [], idx: 0, simT: 0, playing: false, speed: 1, demo: false },
     live: false, hover: null, selected: null, drag: null, lastTs: 0, lastInfo: 0,
@@ -1420,7 +1431,8 @@ function createEngine(cb) {
     const vhUse = usableHeight() / E.view.S;
     const vhAll = E.canvas.height / E.view.S;
     E.view.x = vw >= lay.W ? (lay.W - vw) / 2 : clamp(E.view.x, 0, lay.W - vw);
-    E.view.y = vhUse >= lay.H ? (lay.H - vhUse) / 2 : clamp(E.view.y, 0, Math.max(0, lay.H - vhAll + (vhAll - vhUse)));
+    // The factory sits at the top of its stage; the session panel lives below it.
+    E.view.y = vhUse >= lay.H ? 0 : clamp(E.view.y, 0, Math.max(0, lay.H - vhAll + (vhAll - vhUse)));
   }
   function toWorld(cssX, cssY) {
     return { x: E.view.x + (cssX * E.dpr) / E.view.S, y: E.view.y + (cssY * E.dpr) / E.view.S };
@@ -1477,6 +1489,16 @@ function createEngine(cb) {
       if (a.vx == null) a.vx = target;
       a.vx += (target - a.vx) * Math.min(1, dt * 6);
       if (a.state === "working" || a.state === "handoff") anyWorking = true;
+      if (a.background && a.background.length) {
+        anyWorking = true;
+        // Background work: a thin puff of smoke rises from the machine.
+        if (Math.random() < dt * 1.4) {
+          w.particles.push({
+            kind: "text", text: "∘", x: st.machine.x + st.machine.w - 6 + Math.random() * 4, y: st.machine.y - 2,
+            vx: (Math.random() - 0.5) * 3, vy: -7, g: 0, life: 1.8, max: 1.8, color: "#9ca3af",
+          });
+        }
+      }
       if (a.state === "working" && agentKind(a) === "robot" && Math.random() < dt * 1.6) {
         w.particles.push({
           kind: "code", text: CODE_TOKENS[(Math.random() * CODE_TOKENS.length) | 0], x: st.feet.x + 12 + Math.random() * 8,
@@ -1542,20 +1564,27 @@ function createEngine(cb) {
     g.font = "900 " + tfs + "px " + MONO;
     g.textAlign = "center";
     for (const z of lay.zones) {
-      const p = toScreen(z.x + z.w / 2, L.WALL + L.HEAD / 2 + 2);
-      const label = fitText(g, z.label, z.w * S - 8 * dpr);
       g.strokeStyle = "#0b0d10";
       g.lineWidth = Math.max(3, Math.round(tfs / 4));
+      if (z.count === 0) {
+        // Narrow empty zone: its name runs vertically down the strip.
+        const q = toScreen(z.x + z.w / 2, lay.beltY / 2 + L.WALL / 2);
+        g.save();
+        g.translate(q.x, q.y);
+        g.rotate(-Math.PI / 2);
+        g.font = "900 " + Math.round(tfs * 0.8) + "px " + MONO;
+        const label = fitText(g, z.label + " · VACÍA", (lay.beltY - L.WALL - 12) * S);
+        g.strokeText(label, 0, 0);
+        g.fillStyle = "rgba(248,250,252,0.7)";
+        g.fillText(label, 0, 0);
+        g.restore();
+        continue;
+      }
+      const p = toScreen(z.x + z.w / 2, L.WALL + L.HEAD / 2 + 2);
+      const label = fitText(g, z.label, z.w * S - 8 * dpr);
       g.strokeText(label, p.x, p.y);
       g.fillStyle = "#f8fafc";
       g.fillText(label, p.x, p.y);
-      if (z.count === 0) {
-        const q = toScreen(z.x + z.w / 2, lay.row0Y + L.SLOT_H / 2);
-        g.font = "bold " + Math.round(tfs * 0.6) + "px " + MONO;
-        g.fillStyle = "rgba(255,255,255,0.45)";
-        g.fillText("SIN OPERADORES", q.x, q.y);
-        g.font = "900 " + tfs + "px " + MONO;
-      }
     }
     // Station name plates: name + current task.
     const f1 = Math.round(clamp(4.4 * S, 9 * dpr, 14 * dpr));
@@ -1582,13 +1611,27 @@ function createEngine(cb) {
         const m = st.machine;
         const q = toScreen(m.x + m.w + 2, m.y - 8);
         g.font = "800 " + f2 + "px " + MONO;
-        const t = a.approval && a.approval.kind === "question" ? "Pregunta pendiente" : "Aprobación requerida";
+        const t = a.approval && (a.approval.kind === "question" || a.approval.kind === "text_question") ? "Pregunta pendiente" : "Aprobación requerida";
         const tw = g.measureText(t).width;
         g.textAlign = "left";
         screenPlate(g, q.x, q.y - f2 / 2 - 3 * dpr, tw + 10 * dpr, f2 + 6 * dpr, "#7c2d12", "#1f1410");
         g.fillStyle = "#fb923c";
         g.fillText(t, q.x + 5 * dpr, q.y);
       }
+    }
+    // Background badges: how many processes each station keeps running in the background.
+    g.font = "800 " + f2 + "px " + MONO;
+    g.textAlign = "left";
+    for (const [id, st] of lay.stations) {
+      const a = w.agents.get(id);
+      if (!a || !a.background || !a.background.length) continue;
+      const m = st.machine;
+      const q = toScreen(m.x - 2, m.y + 4);
+      const t = "⚙" + a.background.length;
+      const tw = g.measureText(t).width;
+      screenPlate(g, q.x, q.y - f2 / 2 - 3 * dpr, tw + 10 * dpr, f2 + 6 * dpr, "#38bdf8", "#0f1c2e");
+      g.fillStyle = "#7dd3fc";
+      g.fillText(t, q.x + 5 * dpr, q.y);
     }
     // Package labels.
     g.font = "700 " + f2 + "px " + MONO;
@@ -1791,6 +1834,14 @@ function createEngine(cb) {
     },
     select(id) {
       E.selected = id;
+    },
+    /** CSS height the world takes when fitted into cssW × maxCssH, with the same snapping fit() applies. */
+    fittedHeight(cssW, maxCssH) {
+      const lay = E.world.layout;
+      if (!lay || !cssW) return maxCssH;
+      const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+      const S = clamp(snapScale(Math.max(1, Math.min((cssW * dpr) / lay.W, (maxCssH * dpr) / lay.H)) + 1e-6), 1, 16);
+      return Math.min(maxCssH, Math.ceil((lay.H * S) / dpr) + 2);
     },
     setInset(px) {
       E.inset = px;
@@ -2048,6 +2099,54 @@ async function getSkills(token, agentId, signal) {
   };
 }
 
+/* ---------------------------------------------------------- session log */
+
+const TRANSCRIPT_POLL_MS = 1500;
+const TRANSCRIPT_KEEP = 400;
+const LOG_KINDS = {
+  user: { icon: "›", label: "TÚ", color: "#60a5fa", text: "#e2e8f0", bg: "#0f1b2d" },
+  assistant: { icon: "◆", label: "CLAUDE", color: "#fbbf24", text: "#e5e7eb", bg: "transparent" },
+  tool: { icon: "⚙", label: "", color: "#64748b", text: "#a7f3d0", bg: "transparent" },
+  error: { icon: "✗", label: "ERROR", color: "#f87171", text: "#fca5a5", bg: "#2a0f12" },
+  order: { icon: "➤", label: "PANEL", color: "#c084fc", text: "#e9d5ff", bg: "#1e1430" },
+  bg: { icon: "⏱", label: "", color: "#38bdf8", text: "#bae6fd", bg: "transparent" },
+  question: { icon: "❓", label: "", color: "#fde68a", text: "#fde68a", bg: "#241a0b" },
+};
+
+async function getTranscript(token, agentId, after, signal) {
+  const res = await fetch("/transcript?agentId=" + encodeURIComponent(agentId) + "&after=" + (after || 0), {
+    headers: { "X-Factory-Token": token }, cache: "no-store", signal,
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (err) {
+    console.warn("pixel-factory: transcript response was not JSON", err);
+  }
+  if (!res.ok) throw new Error((data && data.error) || "HTTP " + res.status);
+  const list = data && Array.isArray(data.entries) ? data.entries : [];
+  return list
+    .filter((e) => e && typeof e.seq === "number" && LOG_KINDS[e.kind] && typeof e.text === "string")
+    .map((e) => ({ seq: e.seq, ts: typeof e.ts === "number" ? e.ts : 0, kind: e.kind, text: e.text.slice(0, 4000) }));
+}
+
+/** Without a bridge (replay or cloud), the log is rebuilt from what the events carried. */
+function fallbackLog(a) {
+  const out = a.history.map((t, i) => ({ seq: i + 1, ts: 0, kind: "tool", text: t }));
+  if (a.message) out.push({ seq: out.length + 1, ts: 0, kind: "assistant", text: a.message });
+  return out;
+}
+function hhmmss(ts) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()].map((n) => String(n).padStart(2, "0")).join(":");
+}
+function ago(ts) {
+  if (!ts) return "";
+  const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+  return s < 60 ? s + " s" : s < 3600 ? Math.floor(s / 60) + " min" : Math.floor(s / 3600) + " h " + (Math.floor(s / 60) % 60) + " min";
+}
+
 /** Prefix matches first (full name or alias), then the part after "plugin:", then anywhere; manual-only last. */
 function matchSkills(skills, query, limit) {
   const q = query.toLowerCase();
@@ -2103,9 +2202,9 @@ const SHADOW_TEXT = "2px 2px 0 #000";
 const ST = {
   root: {
     fontFamily: MONO, background: "#15171b", color: "#e5e7eb", height: "100vh", minHeight: 600, position: "relative",
-    overflow: "hidden", fontSize: 12,
+    overflow: "hidden", fontSize: 12, display: "flex", flexDirection: "column",
   },
-  stage: { position: "absolute", inset: 0 },
+  stage: { position: "relative", flex: "0 0 auto", overflow: "hidden", borderBottom: "3px solid #0b0d10" },
   canvas: { width: "100%", height: "100%", display: "block", imageRendering: "pixelated", touchAction: "none" },
   title: { fontWeight: 900, letterSpacing: 1.5, color: "#f1f5f9", textShadow: SHADOW_TEXT, fontSize: 13, textTransform: "uppercase" },
   pre: {
@@ -2137,18 +2236,12 @@ function bigBtn(color, active) {
 function zoneLabel(id) {
   return (ZONE_BY_ID[id] || ZONE_BY_ID.assembly).label;
 }
-function checklistFor(a) {
-  if (a.tasks && a.tasks.length) return a.tasks;
-  return a.history.slice(-8).map((label, i, arr) => {
-    const last = i === arr.length - 1;
-    return { label, status: last && ACTIVE_STATES.has(a.state) ? "doing" : "done" };
-  });
-}
 function instructionFor(a, kind, text, extra) {
   const who = a.name + " (" + a.id + ", " + zoneLabel(a.zone) + ")";
   if (kind === "approve") return "Para " + who + ": aprobado, continúa con «" + (a.currentTask || "la tarea actual") + "».";
   if (kind === "stop") return "Para " + who + ": DETÉN la línea. No ejecutes más herramientas y espera instrucciones.";
   if (kind === "deny") return "Para " + who + ": denegado. No ejecutes esa acción; propón una alternativa.";
+  if (kind === "reply") return "Para " + who + ": respuesta a tu pregunta: " + (extra || text || "").trim();
   if (kind === "answer" && extra) {
     const parts = Object.keys(extra).map((q) => "«" + q + "» → " + (Array.isArray(extra[q]) ? extra[q].join(", ") : extra[q]));
     return "Para " + who + ": respuestas a tus preguntas: " + parts.join("; ") + ".";
@@ -2224,10 +2317,13 @@ export default function PixelFactory() {
   const [toast, setToast] = useState(null);
   const [busy, setBusy] = useState(false);
   const [manualCopy, setManualCopy] = useState("");
-  const [inspMin, setInspMin] = useState(false);
-  const [logMin, setLogMin] = useState(false);
   const [logTab, setLogTab] = useState("log");
   const [stageW, setStageW] = useState(1200);
+  const [viewH, setViewH] = useState(typeof window !== "undefined" ? window.innerHeight : 900);
+  const [trx, setTrx] = useState({ agentId: "", entries: [], error: "" });
+  const trxLastRef = useRef(0);
+  const logBoxRef = useRef(null);
+  const logStickRef = useRef(true);
 
   if (!engineRef.current) {
     engineRef.current = createEngine({
@@ -2236,24 +2332,11 @@ export default function PixelFactory() {
     });
   }
   const engine = engineRef.current;
-  const hudObsRef = useRef(null);
-  // The bottom-left HUD reserves its own height so auto-fit never hides operators under it.
-  const hudRef = useCallback(
-    (el) => {
-      if (hudObsRef.current) {
-        hudObsRef.current.disconnect();
-        hudObsRef.current = null;
-      }
-      if (!el) {
-        engine.setInset(HUD_INSET);
-        return;
-      }
-      const ro = new ResizeObserver(() => engine.setInset(Math.max(HUD_INSET, el.offsetHeight + 20)));
-      ro.observe(el);
-      hudObsRef.current = ro;
-    },
-    [engine],
-  );
+  useEffect(() => {
+    const onResize = () => setViewH(window.innerHeight);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
   const isLive = mode === "live" || mode === "reconnecting" || mode === "connecting";
   const canCommand = mode === "live";
   const narrow = stageW < 900;
@@ -2295,7 +2378,6 @@ export default function PixelFactory() {
       if (hit !== undefined && hit !== null) {
         engine.select(hit);
         setSelected(hit);
-        setInspMin(false);
       }
     };
     const onLeave = () => engine.pointerLeave();
@@ -2422,6 +2504,49 @@ export default function PixelFactory() {
       });
     return () => ac.abort();
   }, [wantsSkills, selected]);
+  // Session log: polled from the bridge only for the selected station and only while the tab is visible.
+  useEffect(() => {
+    trxLastRef.current = 0;
+    logStickRef.current = true;
+    setTrx({ agentId: selected || "", entries: [], error: "" });
+    if (!canCommand || !selected) return undefined;
+    let stopped = false;
+    let ctl = null;
+    let timer = 0;
+    const tick = async () => {
+      if (stopped) return;
+      if (document.visibilityState === "visible") {
+        ctl = new AbortController();
+        try {
+          const entries = await getTranscript(tokenRef.current, selected, trxLastRef.current, ctl.signal);
+          if (stopped) return;
+          if (entries.length) trxLastRef.current = entries[entries.length - 1].seq;
+          setTrx((cur) =>
+            cur.agentId !== selected
+              ? cur
+              : entries.length || cur.error
+                ? { agentId: selected, entries: cur.entries.concat(entries).slice(-TRANSCRIPT_KEEP), error: "" }
+                : cur,
+          );
+        } catch (err) {
+          if (stopped || ctl.signal.aborted) return;
+          console.error("pixel-factory: transcript fetch failed", err);
+          setTrx((cur) => ({ ...cur, error: err && err.message ? err.message : "desconocido" }));
+        }
+      }
+      if (!stopped) timer = setTimeout(tick, TRANSCRIPT_POLL_MS);
+    };
+    tick();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      if (ctl) ctl.abort();
+    };
+  }, [canCommand, selected]);
+  useEffect(() => {
+    const el = logBoxRef.current;
+    if (el && logStickRef.current) el.scrollTop = el.scrollHeight;
+  }, [trx.entries.length, selected]);
   const skillsReady = skillInfo.agentId === selected && !skillInfo.loading && !skillInfo.error;
   const slash = canCommand && !acClosed ? /^\/(\S*)$/.exec(orderText) : null;
   const suggestions = slash && skillsReady ? matchSkills(skillInfo.skills, slash[1], SKILL_SUGGESTIONS) : null;
@@ -2447,7 +2572,6 @@ export default function PixelFactory() {
     (id) => {
       engine.select(id);
       setSelected(id);
-      setInspMin(false);
     },
     [engine],
   );
@@ -2493,6 +2617,16 @@ export default function PixelFactory() {
         return;
       }
       const body = { agentId: agent.id, kind };
+      if (kind === "reply") {
+        const text = String(extra != null ? extra : orderText).trim().slice(0, 2000);
+        if (!agent.approval || agent.approval.kind !== "text_question" || !text) {
+          setToast({ ok: false, text: "Escribe o elige una respuesta" });
+          return;
+        }
+        body.requestId = agent.approval.requestId;
+        body.inputHash = agent.approval.inputHash;
+        body.text = text;
+      }
       if (kind === "command") {
         if (!orderText.trim()) {
           setToast({ ok: false, text: "Escribe una orden antes de enviarla" });
@@ -2524,7 +2658,7 @@ export default function PixelFactory() {
       setBusy(true);
       try {
         const res = await postCommand(tokenRef.current, body);
-        if (kind === "command") setOrderText("");
+        if (kind === "command" || (kind === "reply" && extra == null)) setOrderText("");
         setToast({ ok: true, text: (res && res.message) || "Orden registrada" });
       } catch (err) {
         console.error("pixel-factory: command failed", err);
@@ -2651,61 +2785,72 @@ export default function PixelFactory() {
     h("div", { style: { marginTop: 6, fontWeight: 900, letterSpacing: 1, textShadow: SHADOW_TEXT } }, "AGENTES ACTIVOS: " + active + " / " + all.length),
   );
 
-  const logRows = world.log.slice(-14).reverse();
+  const logRows = world.log.slice(-40).reverse();
   const questPanel = h(
     "div",
-    { style: Object.assign({}, PANEL, { display: "flex", flexDirection: "column", overflow: "hidden" }) },
+    { style: Object.assign({}, PANEL, { display: "flex", flexDirection: "column", overflow: "hidden", flex: 1, minHeight: narrow ? 160 : 0 }) },
     h(
       "div",
-      { style: { display: "flex", alignItems: "center", gap: 4, padding: "5px 8px", background: "#26324a", borderBottom: logMin ? "none" : "2px solid #0b0d10" } },
+      { style: { display: "flex", alignItems: "center", gap: 4, padding: "5px 8px", background: "#26324a", borderBottom: "2px solid #0b0d10" } },
       h("span", { style: Object.assign({}, ST.title, { flex: 1 }) }, "QUEST LOG"),
-      h("button", { onClick: () => { setLogTab("log"); setLogMin(false); }, style: btnStyle(logTab === "log" ? "#fbbf24" : "#64748b") }, "REGISTRO"),
-      h("button", { onClick: () => { setLogTab("roster"); setLogMin(false); }, style: btnStyle(logTab === "roster" ? "#fbbf24" : "#64748b") }, "OPERADORES"),
-      h("button", { onClick: () => setLogMin((v) => !v), title: logMin ? "Mostrar" : "Ocultar", style: Object.assign(btnStyle("#dc2626"), { color: "#fff", padding: "0 7px" }) }, logMin ? "+" : "×"),
+      h("button", { onClick: () => setLogTab("log"), style: btnStyle(logTab === "log" ? "#fbbf24" : "#64748b") }, "REGISTRO"),
+      h("button", { onClick: () => setLogTab("roster"), style: btnStyle(logTab === "roster" ? "#fbbf24" : "#64748b") }, "OPERADORES"),
     ),
-    logMin
-      ? null
-      : h(
-          "div",
-          { style: { maxHeight: 128, overflowY: "auto", padding: "6px 8px", fontSize: 11, lineHeight: 1.55 } },
-          logTab === "log"
-            ? logRows.length
-              ? logRows.map((e) =>
-                  h(
-                    "div",
-                    { key: "l" + e.seq, style: { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } },
-                    h("span", { style: { color: "#94a3b8" } }, String(e.seq).padStart(3, "0") + ": "),
-                    h("span", { style: { color: STATE_INFO[e.state] ? STATE_INFO[e.state].color : "#e5e7eb", fontWeight: 800 } }, e.name),
-                    h("span", { style: { color: "#e5e7eb" } }, " → " + e.text),
-                    e.xp ? h("span", { style: { color: "#fbbf24", fontWeight: 800 } }, " (+" + e.xp + " XP)") : null,
-                  ),
-                )
-              : h("div", { style: { color: "#64748b" } }, "Sin misiones todavía.")
-            : roster.length
-              ? roster.map((a) =>
-                  h(
-                    "button",
-                    {
-                      key: "r" + a.id,
-                      onClick: () => select(a.id),
-                      style: {
-                        display: "flex", width: "100%", alignItems: "center", gap: 6, textAlign: "left", fontFamily: MONO,
-                        fontSize: 11, background: a.id === selected ? "#3a3208" : "#141b29", color: "#e5e7eb",
-                        border: "2px solid #0b0d10", borderLeft: "5px solid " + ZONE_BY_ID[a.zone].color, padding: "3px 6px",
-                        cursor: "pointer", marginBottom: 3,
-                      },
-                    },
-                    h("span", { style: { width: 8, height: 8, background: STATE_INFO[a.state].color, border: "1px solid #000", flex: "0 0 auto" } }),
-                    h("span", { style: { flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, a.name),
-                    h("span", { style: { color: STATE_INFO[a.state].color, fontSize: 9, fontWeight: 800 } }, STATE_INFO[a.state].label),
-                  ),
-                )
-              : h("div", { style: { color: "#64748b" } }, "Aún no hay operadores en planta."),
-        ),
+    h(
+      "div",
+      { style: { flex: 1, minHeight: 0, maxHeight: narrow ? 220 : undefined, overflowY: "auto", padding: "6px 8px", fontSize: 11, lineHeight: 1.55 } },
+      logTab === "log"
+        ? logRows.length
+          ? logRows.map((e) =>
+              h(
+                "div",
+                { key: "l" + e.seq, style: { whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } },
+                h("span", { style: { color: "#94a3b8" } }, String(e.seq).padStart(3, "0") + ": "),
+                h("span", { style: { color: STATE_INFO[e.state] ? STATE_INFO[e.state].color : "#e5e7eb", fontWeight: 800 } }, e.name),
+                h("span", { style: { color: "#e5e7eb" } }, " → " + e.text),
+                e.xp ? h("span", { style: { color: "#fbbf24", fontWeight: 800 } }, " (+" + e.xp + " XP)") : null,
+              ),
+            )
+          : h("div", { style: { color: "#64748b" } }, "Sin misiones todavía.")
+        : roster.length
+          ? roster.map((a) =>
+              h(
+                "button",
+                {
+                  key: "r" + a.id,
+                  onClick: () => select(a.id),
+                  style: {
+                    display: "flex", width: "100%", alignItems: "center", gap: 6, textAlign: "left", fontFamily: MONO,
+                    fontSize: 11, background: a.id === selected ? "#3a3208" : "#141b29", color: "#e5e7eb",
+                    border: "2px solid #0b0d10", borderLeft: "5px solid " + ZONE_BY_ID[a.zone].color, padding: "3px 6px",
+                    cursor: "pointer", marginBottom: 3,
+                  },
+                },
+                h("span", { style: { width: 8, height: 8, background: STATE_INFO[a.state].color, border: "1px solid #000", flex: "0 0 auto" } }),
+                h("span", { style: { flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, a.name),
+                a.background && a.background.length ? h("span", { style: { color: "#7dd3fc", fontSize: 9, fontWeight: 800 } }, "⚙" + a.background.length) : null,
+                h("span", { style: { color: STATE_INFO[a.state].color, fontSize: 9, fontWeight: 800 } }, STATE_INFO[a.state].label),
+              ),
+            )
+          : h("div", { style: { color: "#64748b" } }, "Aún no hay operadores en planta."),
+    ),
   );
 
-  let inspector = null;
-  if (agent) {
+  const placeholder = (text) => h("div", { style: { padding: 14, color: "#64748b", lineHeight: 1.5 } }, text);
+  let sessionPanel;
+  let controlPanel;
+  if (!agent) {
+    sessionPanel = h(
+      Window,
+      { title: "REGISTRO DE SESIÓN", style: { minHeight: narrow ? 200 : 0, minWidth: 0, flex: 1, width: "100%" } },
+      placeholder("Elige una estación en la planta o en OPERADORES para ver su registro: tus mensajes, lo que responde Claude, cada herramienta y lo que corre en segundo plano."),
+    );
+    controlPanel = h(
+      Window,
+      { title: canCommand ? "CONTROL LOCAL" : "CONTROL · MODO NUBE", style: { minHeight: narrow ? 120 : 0, minWidth: 0, flex: 1, width: "100%" } },
+      placeholder("Selecciona una estación para aprobar, responder o enviarle órdenes."),
+    );
+  } else {
     const zone = ZONE_BY_ID[agent.zone];
     const info = STATE_INFO[agent.state];
     const level = Math.floor(agent.xp / 100) + 1;
@@ -2715,12 +2860,13 @@ export default function PixelFactory() {
     const apExpired = ap ? ap.expired || (remaining !== null && remaining <= 0) : true;
     const approveDisabled = busy || (canCommand && (!ap || apExpired || ap.truncated));
     const denyDisabled = busy || (canCommand && (!ap || apExpired));
-    const checklist = checklistFor(agent);
     const isQuestion = Boolean(ap && ap.kind === "question");
+    const isTextQ = Boolean(ap && ap.kind === "text_question");
     const draft = ap && qDraft.rid === ap.requestId ? qDraft : { rid: ap ? ap.requestId : "", picks: {}, other: {} };
     const qDisabled = busy || (canCommand && apExpired);
     const answers = isQuestion ? buildAnswers(ap, draft) : null;
     const answerDisabled = qDisabled || !answers;
+    const deadline = remaining !== null ? " · " + (apExpired ? "plazo vencido: responde en la terminal" : "quedan " + remaining + " s") : "";
     const editDraft = (fn) =>
       setQDraft((d0) => {
         const d = d0.rid === draft.rid ? d0 : { rid: draft.rid, picks: {}, other: {} };
@@ -2740,17 +2886,24 @@ export default function PixelFactory() {
         if (!multi && text) d.picks[qi] = [];
         return d;
       });
+    const optionBtn = (key, on, disabled, onClick, children) =>
+      h(
+        "button",
+        {
+          key, disabled, onClick,
+          style: {
+            textAlign: "left", cursor: disabled ? "not-allowed" : "pointer", fontFamily: MONO, fontSize: 11, padding: "5px 7px",
+            background: on ? "#1e3a8a" : "#0f172a", color: "#e5e7eb", border: "2px solid " + (on ? "#60a5fa" : "#334155"),
+            opacity: disabled ? 0.6 : 1,
+          },
+        },
+        children,
+      );
     const questionCard = isQuestion
       ? h(
           "div",
-          { style: { border: "2px solid #92400e", background: "#241a0b", padding: 6, display: "flex", flexDirection: "column", gap: 8, maxHeight: 280, overflowY: "auto" } },
-          h(
-            "div",
-            { style: { color: "#fde68a" } },
-            "❓ ",
-            h("b", null, ap.questions.length > 1 ? ap.questions.length + " preguntas" : "Pregunta"),
-            remaining !== null ? " · " + (apExpired ? "plazo vencido: responde en la terminal" : "quedan " + remaining + " s") : "",
-          ),
+          { style: { border: "2px solid #92400e", background: "#241a0b", padding: 6, display: "flex", flexDirection: "column", gap: 8 } },
+          h("div", { style: { color: "#fde68a" } }, "❓ ", h("b", null, ap.questions.length > 1 ? ap.questions.length + " preguntas" : "Pregunta"), deadline),
           ap.questions.map((q, qi) =>
             h(
               "div",
@@ -2764,20 +2917,15 @@ export default function PixelFactory() {
               h("div", { style: { color: "#f8fafc", fontWeight: 800, lineHeight: 1.35 } }, q.question),
               q.options.map((op) => {
                 const on = (draft.picks[qi] || []).indexOf(op.label) >= 0;
-                return h(
-                  "button",
-                  {
-                    key: "o" + op.label,
-                    disabled: qDisabled,
-                    onClick: () => togglePick(qi, op.label, q.multiSelect),
-                    style: {
-                      textAlign: "left", cursor: qDisabled ? "not-allowed" : "pointer", fontFamily: MONO, fontSize: 11, padding: "5px 7px",
-                      background: on ? "#1e3a8a" : "#0f172a", color: "#e5e7eb", border: "2px solid " + (on ? "#60a5fa" : "#334155"),
-                      opacity: qDisabled ? 0.6 : 1,
-                    },
-                  },
-                  h("span", { style: { fontWeight: 800 } }, (q.multiSelect ? (on ? "☑ " : "☐ ") : on ? "◉ " : "○ ") + op.label),
-                  op.description ? h("div", { style: { color: "#94a3b8", fontSize: 10, marginTop: 2 } }, op.description) : null,
+                return optionBtn(
+                  "o" + op.label,
+                  on,
+                  qDisabled,
+                  () => togglePick(qi, op.label, q.multiSelect),
+                  [
+                    h("span", { key: "l", style: { fontWeight: 800 } }, (q.multiSelect ? (on ? "☑ " : "☐ ") : on ? "◉ " : "○ ") + op.label),
+                    op.description ? h("div", { key: "d", style: { color: "#94a3b8", fontSize: 10, marginTop: 2 } }, op.description) : null,
+                  ],
                 );
               }),
               h("input", {
@@ -2786,248 +2934,287 @@ export default function PixelFactory() {
                 disabled: qDisabled,
                 placeholder: "Otra respuesta…",
                 onChange: (e) => setOther(qi, e.target.value, q.multiSelect),
-                style: {
-                  background: "#0b0d10", color: "#e5e7eb", border: "2px solid #334155", fontFamily: MONO, fontSize: 11, padding: "5px 7px",
-                },
+                style: { background: "#0b0d10", color: "#e5e7eb", border: "2px solid #334155", fontFamily: MONO, fontSize: 11, padding: "5px 7px" },
               }),
             ),
           ),
         )
       : null;
-    const label = (k, v, color) =>
-      h("div", { style: { lineHeight: 1.5 } }, h("span", { style: { color: "#94a3b8" } }, k + ": "), h("span", { style: { color: color || "#f1f5f9", fontWeight: 700 } }, v));
-    const left = h(
-      "div",
-      { style: { display: "flex", flexDirection: "column", gap: 8, minWidth: 0 } },
-      h(
-        "div",
-        { style: { display: "flex", gap: 10 } },
-        h(Portrait, { agent }),
-        h(
+    const textQCard = isTextQ
+      ? h(
           "div",
-          { style: { minWidth: 0, flex: 1 } },
-          renaming && renaming.id === agent.id
-            ? h("input", {
-                autoFocus: true,
-                value: renaming.text,
-                maxLength: 40,
-                disabled: busy,
-                placeholder: "Nombre (vacío = el de la sesión)",
-                onChange: (e) => setRenaming({ id: agent.id, text: e.target.value }),
-                onKeyDown: (e) => {
-                  if (e.key === "Enter") act("rename", renaming.text);
-                  if (e.key === "Escape") setRenaming(null);
-                },
-                onBlur: () => setRenaming(null),
-                style: {
-                  width: "100%", boxSizing: "border-box", background: "#0b0d10", color: "#fbbf24", border: "2px solid #fbbf24",
-                  fontFamily: MONO, fontSize: 13, fontWeight: 900, padding: "3px 6px",
-                },
-              })
-            : h(
-                "div",
-                { style: { display: "flex", alignItems: "baseline", gap: 6 } },
-                h("div", { style: { color: "#fbbf24", fontWeight: 900, fontSize: 14, textShadow: SHADOW_TEXT, wordBreak: "break-word" } }, agent.name),
-                h(
-                  "button",
-                  {
-                    title: "Renombrar en la fábrica (Enter guarda, Esc cancela)",
-                    onClick: () => setRenaming({ id: agent.id, text: agent.name }),
-                    style: { background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 13, padding: 0, fontFamily: MONO },
-                  },
-                  "✎",
-                ),
-              ),
-          label("Avatar", AVATAR_LABEL[agentKind(agent)]),
-          label("Zona", zone.label, zone.color),
-          label("Rol", agent.role || "Operador de línea"),
-          h(
-            "div",
-            { style: { display: "flex", alignItems: "center", gap: 6, marginTop: 3 } },
-            h("span", { style: { color: "#94a3b8" } }, "Nivel: "),
-            h("span", { style: { color: "#fbbf24", fontWeight: 900 } }, String(level)),
-            h(
-              "div",
-              { style: { flex: 1, height: 9, background: "#0b1220", border: "2px solid #0b0d10" } },
-              h("div", { style: { width: xpPct + "%", height: "100%", background: "linear-gradient(90deg,#16a34a,#4ade80)" } }),
-            ),
-            h("span", { style: { color: "#86efac", fontSize: 10 } }, agent.xp + " XP"),
-          ),
-        ),
-      ),
-      h(
-        "div",
-        null,
-        h(
-          "div",
-          { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", marginBottom: 4 } },
-          h("span", { style: ST.chip(info.color) }, info.label),
-          agent.tool ? h("span", { style: ST.chip("#cbd5e1") }, "🔧 " + agent.tool) : null,
-        ),
-        h("div", { style: { color: "#94a3b8" } }, "Tarea actual:"),
-        h("div", { style: { color: "#fbbf24", fontWeight: 800, fontSize: 13, lineHeight: 1.35 } }, agent.currentTask || "Sin tarea asignada"),
-        agent.toolDetail ? h("pre", { style: Object.assign({}, ST.pre, { marginTop: 4 }) }, agent.toolDetail) : null,
-        agent.message
-          ? h("div", { style: { marginTop: 4, color: "#cbd5e1", borderLeft: "3px solid #4a5d7e", paddingLeft: 6, fontStyle: "italic" } }, agent.message)
-          : null,
-      ),
-      h(
-        "div",
-        null,
-        h("div", { style: Object.assign({}, ST.title, { fontSize: 11, marginBottom: 4 }) }, "Checklist de producción"),
-        checklist.length
-          ? checklist.map((t, i) => {
-              const s = TASK_STATUS[t.status] || TASK_STATUS.todo;
-              return h(
-                "div",
-                { key: "t" + i, style: { display: "flex", gap: 6, alignItems: "baseline" } },
-                h("span", { style: { color: s.color, width: 12 } }, s.mark),
-                h("span", { style: { flex: 1, color: t.status === "done" ? "#9ca3af" : "#e5e7eb" } }, t.label),
-                h("span", { style: { color: s.color, fontSize: 9, fontWeight: 800 } }, s.label),
-              );
-            })
-          : h("div", { style: { color: "#64748b" } }, "Sin subtareas registradas."),
-      ),
-    );
-    const right = h(
-      "div",
-      { style: { display: "flex", flexDirection: "column", gap: 6, minWidth: 0, borderLeft: narrow ? "none" : "2px solid #0b0d10", paddingLeft: narrow ? 0 : 10 } },
-      h("div", { style: ST.title }, canCommand ? "CONTROL LOCAL" : "CONTROL · MODO NUBE"),
-      isQuestion
-        ? questionCard
-        : ap
+          { style: { border: "2px solid #92400e", background: "#241a0b", padding: 6, display: "flex", flexDirection: "column", gap: 6 } },
+          h("div", { style: { color: "#fde68a" } }, "❓ ", h("b", null, "Pregunta en el chat"), deadline),
+          h("div", { style: { color: "#f8fafc", whiteSpace: "pre-wrap", maxHeight: 150, overflowY: "auto", lineHeight: 1.4, fontSize: 11 } }, ap.text),
+          ap.options.map((o) => optionBtn("t" + o, false, qDisabled, () => act("reply", o), h("span", { style: { fontWeight: 800 } }, "➤ " + o))),
+          h("div", { style: { color: "#94a3b8", fontSize: 10 } }, "O escribe tu respuesta abajo y pulsa RESPONDER."),
+        )
+      : null;
+    const permissionCard =
+      ap && !isQuestion && !isTextQ
         ? h(
             "div",
             { style: { border: "2px solid #7f1d1d", background: "#2a0f12", padding: 6 } },
-            h(
-              "div",
-              { style: { color: "#fecaca", marginBottom: 4 } },
-              "⚠ ",
-              h("b", null, ap.tool || "?"),
-              remaining !== null ? " · " + (apExpired ? "plazo vencido: responde en la terminal" : "quedan " + remaining + " s") : "",
-            ),
-            h("pre", { style: Object.assign({}, ST.pre, { color: "#fde68a", maxHeight: 110 }) }, ap.input || "(sin detalle)"),
+            h("div", { style: { color: "#fecaca", marginBottom: 4 } }, "⚠ ", h("b", null, ap.tool || "?"), deadline),
+            h("pre", { style: Object.assign({}, ST.pre, { color: "#fde68a", maxHeight: 140 }) }, ap.input || "(sin detalle)"),
             ap.truncated ? h("div", { style: { color: "#fca5a5", marginTop: 4 } }, "Entrada demasiado grande: apruébala en la terminal.") : null,
           )
-        : null,
-      isQuestion
-        ? h(
-            "button",
-            {
-              style: Object.assign(btnStyle("#22c55e", answerDisabled, true), { fontSize: 13, padding: "10px" }),
-              disabled: answerDisabled,
-              onClick: () => act("answer", answers),
+        : null;
+
+    const nameRow =
+      renaming && renaming.id === agent.id
+        ? h("input", {
+            autoFocus: true,
+            value: renaming.text,
+            maxLength: 40,
+            disabled: busy,
+            placeholder: "Nombre (vacío = el de la sesión)",
+            onChange: (e) => setRenaming({ id: agent.id, text: e.target.value }),
+            onKeyDown: (e) => {
+              if (e.key === "Enter") act("rename", renaming.text);
+              if (e.key === "Escape") setRenaming(null);
             },
-            canCommand ? "➤ RESPONDER" : "⧉ COPIAR RESPUESTA",
-          )
-        : h(
-            "button",
-            { style: Object.assign(btnStyle("#22c55e", approveDisabled, true), { fontSize: 13, padding: "10px" }), disabled: approveDisabled, onClick: () => act("approve") },
-            "✔ APROBAR LOTE",
-          ),
-      isQuestion
-        ? h("button", { style: btnStyle("#ef4444", busy, true), disabled: busy, onClick: () => act("stop") }, "⛔ DETENER LÍNEA")
+            onBlur: () => setRenaming(null),
+            style: {
+              width: "100%", boxSizing: "border-box", background: "#0b0d10", color: "#fbbf24", border: "2px solid #fbbf24",
+              fontFamily: MONO, fontSize: 13, fontWeight: 900, padding: "3px 6px",
+            },
+          })
         : h(
             "div",
-            { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 } },
-            h("button", { style: btnStyle("#fb923c", denyDisabled, true), disabled: denyDisabled, onClick: () => act("deny") }, "✖ DENEGAR"),
-            h("button", { style: btnStyle("#ef4444", busy, true), disabled: busy, onClick: () => act("stop") }, "⛔ DETENER LÍNEA"),
+            { style: { display: "flex", alignItems: "baseline", gap: 6, minWidth: 0 } },
+            h("div", { style: { color: "#fbbf24", fontWeight: 900, fontSize: 14, textShadow: SHADOW_TEXT, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, agent.name),
+            h(
+              "button",
+              {
+                title: "Renombrar en la fábrica (Enter guarda, Esc cancela)",
+                onClick: () => setRenaming({ id: agent.id, text: agent.name }),
+                style: { background: "none", border: "none", color: "#94a3b8", cursor: "pointer", fontSize: 13, padding: 0, fontFamily: MONO },
+              },
+              "✎",
+            ),
+          );
+    const header = h(
+      "div",
+      { style: { display: "flex", gap: 10, alignItems: "center", padding: "8px 10px", borderBottom: "2px solid #0b0d10" } },
+      h(Portrait, { agent }),
+      h(
+        "div",
+        { style: { minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 4 } },
+        nameRow,
+        h(
+          "div",
+          { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", fontSize: 11 } },
+          h("span", { style: ST.chip(info.color) }, info.label),
+          h("span", { style: { color: zone.color, fontWeight: 800 } }, zone.label),
+          h("span", { style: { color: "#94a3b8" } }, "· " + (agent.role || "Operador de línea") + " · " + AVATAR_LABEL[agentKind(agent)]),
+        ),
+        h(
+          "div",
+          { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 11, minWidth: 0 } },
+          h("span", { style: { color: "#94a3b8" } }, "Ahora:"),
+          h("span", { style: { color: "#fbbf24", fontWeight: 800, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, plateLine(agent)),
+          h("span", { style: { marginLeft: "auto", color: "#94a3b8", flexShrink: 0 } }, "NV " + level),
+          h(
+            "div",
+            { style: { width: 80, height: 8, background: "#0b1220", border: "2px solid #0b0d10", flexShrink: 0 } },
+            h("div", { style: { width: xpPct + "%", height: "100%", background: "linear-gradient(90deg,#16a34a,#4ade80)" } }),
           ),
-      h("div", { style: ST.title }, "COMANDO"),
-      h(
-        "div",
-        { style: { display: "flex", gap: 6 } },
-        h("input", {
-          value: orderText,
-          maxLength: 2000,
-          onChange: (e) => {
-            setOrderText(e.target.value);
-            setAcIdx(0);
-            setAcClosed(false);
-          },
-          onKeyDown: (e) => {
-            const items = suggestions ? suggestions.items : [];
-            if (items.length) {
-              const cur = Math.min(acIdx, items.length - 1);
-              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                e.preventDefault();
-                setAcIdx((cur + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
-                return;
-              }
-              if (e.key === "Tab" || e.key === "Enter") {
-                e.preventDefault();
-                pickSkill(items[cur]);
-                return;
-              }
-            }
-            if (e.key === "Escape" && slash) {
-              e.preventDefault();
-              setAcClosed(true);
-              return;
-            }
-            if (e.key === "Enter") act("command");
-          },
-          role: "combobox",
-          "aria-expanded": !!(suggestions && suggestions.items.length),
-          "aria-autocomplete": "list",
-          placeholder: canCommand ? "Orden para " + agent.name + "… («/» para skills)" : "Instrucción a copiar…",
-          style: {
-            flex: 1, minWidth: 0, background: "#0b0d10", color: "#e5e7eb", border: "3px solid #0b0d10",
-            boxShadow: "inset 0 0 0 1px #4a5d7e", fontFamily: MONO, fontSize: 12, padding: "6px 8px",
-          },
-        }),
-        h("button", { style: btnStyle("#60a5fa", busy, true), disabled: busy, onClick: () => act("command") }, canCommand ? "ENVIAR" : "COPIAR"),
-      ),
-      slash ? skillMenu() : null,
-      orderBlock ? h("div", { style: { color: "#f87171", fontSize: 10, lineHeight: 1.45 } }, "⚠ " + orderBlock) : null,
-      manualCopy
-        ? h("textarea", {
-            readOnly: true, value: manualCopy, onFocus: (e) => e.target.select(),
-            style: { width: "100%", boxSizing: "border-box", minHeight: 54, background: "#111827", color: "#fde68a", border: "2px dashed #facc15", fontFamily: MONO, fontSize: 11 },
-          })
-        : null,
-      h(
-        "div",
-        { style: { color: "#64748b", fontSize: 10, lineHeight: 1.45 } },
-        canCommand
-          ? "La orden llega a la sesión en su siguiente herramienta o al terminar el turno."
-          : "Modo nube: los botones copian la instrucción dirigida a este operador.",
+          h("span", { style: { color: "#86efac", fontSize: 10, flexShrink: 0 } }, agent.xp + " XP"),
+        ),
       ),
     );
-    inspector = h(
-      Window,
-      {
-        title: "INSPECTOR DE ESTACIÓN",
-        onMin: () => setInspMin((v) => !v),
-        onClose: closeInspector,
-        style: {
-          position: "absolute", bottom: 10, left: narrow ? 8 : 330, right: narrow ? 8 : 230,
-          maxHeight: inspMin ? undefined : narrow ? "58%" : "52%",
-        },
-      },
-      inspMin
-        ? null
-        : h(
-            "div",
-            {
-              style: {
-                display: "grid", gridTemplateColumns: narrow ? "1fr" : "minmax(0,1.25fr) minmax(0,1fr)", gap: 10,
-                padding: 10, overflowY: "auto",
-              },
-            },
-            left,
-            right,
+    const bgList = agent.background || [];
+    const bgStrip = bgList.length
+      ? h(
+          "div",
+          { style: { display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", padding: "5px 10px", borderBottom: "2px solid #0b0d10", background: "#0c1824" } },
+          h("span", { style: { color: "#38bdf8", fontWeight: 900, fontSize: 10, letterSpacing: 1 } }, "⚙ SEGUNDO PLANO"),
+          bgList.map((b, i) =>
+            h(
+              "span",
+              { key: "b" + i, style: { border: "1px solid #0369a1", color: "#bae6fd", padding: "1px 6px", fontSize: 11, background: "#082f49" } },
+              b.label + (b.kind ? " · " + b.kind : "") + (b.since ? " · " + ago(b.since) : ""),
+            ),
           ),
+        )
+      : null;
+    const tasks = agent.tasks || [];
+    const taskStrip = tasks.length
+      ? h(
+          "div",
+          { style: { display: "flex", gap: 5, flexWrap: "wrap", padding: "5px 10px", borderBottom: "2px solid #0b0d10", maxHeight: 64, overflowY: "auto" } },
+          h("span", { style: { color: "#94a3b8", fontWeight: 900, fontSize: 10, letterSpacing: 1 } }, "TAREAS"),
+          tasks.map((t, i) => {
+            const st = TASK_STATUS[t.status] || TASK_STATUS.todo;
+            return h(
+              "span",
+              { key: "t" + i, style: { color: t.status === "done" ? "#9ca3af" : "#e5e7eb", fontSize: 11, border: "1px solid #334155", padding: "0 5px" } },
+              h("span", { style: { color: st.color } }, st.mark + " "),
+              t.label,
+            );
+          }),
+        )
+      : null;
+    const entries = canCommand ? (trx.agentId === agent.id ? trx.entries : []) : fallbackLog(agent);
+    const logBox = h(
+      "div",
+      {
+        ref: logBoxRef,
+        onScroll: (e) => {
+          const el = e.currentTarget;
+          logStickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+        },
+        style: { flex: 1, minHeight: narrow ? 220 : 0, overflowY: "auto", padding: "6px 10px", fontSize: 12, lineHeight: 1.45 },
+      },
+      canCommand && trx.error && trx.agentId === agent.id
+        ? h("div", { style: { color: "#f87171", marginBottom: 6 } }, "No se pudo leer el registro: " + trx.error)
+        : null,
+      entries.length
+        ? entries.map((e) => {
+            const k = LOG_KINDS[e.kind];
+            return h(
+              "div",
+              {
+                key: "e" + e.seq,
+                style: {
+                  display: "flex", gap: 8, padding: e.kind === "tool" || e.kind === "bg" ? "1px 4px" : "5px 6px", margin: "2px 0",
+                  background: k.bg, borderLeft: "3px solid " + (e.kind === "tool" ? "transparent" : k.color),
+                },
+              },
+              h("span", { style: { color: "#475569", fontSize: 10, flexShrink: 0, paddingTop: 1, width: 52 } }, hhmmss(e.ts)),
+              h("span", { style: { color: k.color, fontWeight: 900, flexShrink: 0, width: 14, textAlign: "center" } }, k.icon),
+              h(
+                "div",
+                { style: { minWidth: 0, flex: 1 } },
+                k.label ? h("div", { style: { color: k.color, fontWeight: 900, fontSize: 10, letterSpacing: 1 } }, k.label) : null,
+                h(
+                  "div",
+                  {
+                    style: {
+                      color: k.text, whiteSpace: "pre-wrap", wordBreak: "break-word",
+                      fontSize: e.kind === "tool" || e.kind === "bg" ? 11 : 12,
+                    },
+                  },
+                  e.text,
+                ),
+              ),
+            );
+          })
+        : h("div", { style: { color: "#64748b" } }, canCommand ? "Cargando el registro de la sesión…" : "Sin registro en este modo."),
+    );
+    sessionPanel = h(
+      Window,
+      { title: "REGISTRO DE SESIÓN", onClose: closeInspector, style: { minHeight: narrow ? 360 : 0, minWidth: 0, flex: 1, width: "100%" } },
+      header,
+      bgStrip,
+      taskStrip,
+      logBox,
+    );
+
+    const send = () => act(isTextQ && canCommand ? "reply" : "command");
+    controlPanel = h(
+      Window,
+      { title: canCommand ? "CONTROL LOCAL" : "CONTROL · MODO NUBE", style: { minHeight: 0, minWidth: 0, flex: 1, width: "100%" } },
+      h(
+        "div",
+        { style: { display: "flex", flexDirection: "column", gap: 6, padding: 10, overflowY: "auto", flex: 1, minHeight: 0 } },
+        questionCard,
+        textQCard,
+        permissionCard,
+        isQuestion
+          ? h(
+              "button",
+              { style: Object.assign(btnStyle("#22c55e", answerDisabled, true), { fontSize: 13, padding: "10px" }), disabled: answerDisabled, onClick: () => act("answer", answers) },
+              canCommand ? "➤ RESPONDER" : "⧉ COPIAR RESPUESTA",
+            )
+          : isTextQ
+            ? null
+            : h(
+                "button",
+                { style: Object.assign(btnStyle("#22c55e", approveDisabled, true), { fontSize: 13, padding: "10px" }), disabled: approveDisabled, onClick: () => act("approve") },
+                "✔ APROBAR LOTE",
+              ),
+        isQuestion || isTextQ
+          ? h("button", { style: btnStyle("#ef4444", busy, true), disabled: busy, onClick: () => act("stop") }, "⛔ DETENER LÍNEA")
+          : h(
+              "div",
+              { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 } },
+              h("button", { style: btnStyle("#fb923c", denyDisabled, true), disabled: denyDisabled, onClick: () => act("deny") }, "✖ DENEGAR"),
+              h("button", { style: btnStyle("#ef4444", busy, true), disabled: busy, onClick: () => act("stop") }, "⛔ DETENER LÍNEA"),
+            ),
+        h("div", { style: ST.title }, isTextQ ? "TU RESPUESTA" : "COMANDO"),
+        h(
+          "div",
+          { style: { display: "flex", gap: 6 } },
+          h("input", {
+            value: orderText,
+            maxLength: 2000,
+            onChange: (e) => {
+              setOrderText(e.target.value);
+              setAcIdx(0);
+              setAcClosed(false);
+            },
+            onKeyDown: (e) => {
+              const items = suggestions ? suggestions.items : [];
+              if (items.length) {
+                const cur = Math.min(acIdx, items.length - 1);
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setAcIdx((cur + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
+                  return;
+                }
+                if (e.key === "Tab" || e.key === "Enter") {
+                  e.preventDefault();
+                  pickSkill(items[cur]);
+                  return;
+                }
+              }
+              if (e.key === "Escape" && slash) {
+                e.preventDefault();
+                setAcClosed(true);
+                return;
+              }
+              if (e.key === "Enter") send();
+            },
+            role: "combobox",
+            "aria-expanded": !!(suggestions && suggestions.items.length),
+            "aria-autocomplete": "list",
+            placeholder: isTextQ
+              ? "Responde a " + agent.name + "…"
+              : canCommand
+                ? "Orden para " + agent.name + "… («/» para skills)"
+                : "Instrucción a copiar…",
+            style: {
+              flex: 1, minWidth: 0, background: "#0b0d10", color: "#e5e7eb", border: "3px solid #0b0d10",
+              boxShadow: "inset 0 0 0 1px #4a5d7e", fontFamily: MONO, fontSize: 12, padding: "6px 8px",
+            },
+          }),
+          h("button", { style: btnStyle(isTextQ ? "#22c55e" : "#60a5fa", busy, true), disabled: busy, onClick: send }, isTextQ ? "RESPONDER" : canCommand ? "ENVIAR" : "COPIAR"),
+        ),
+        slash ? skillMenu() : null,
+        orderBlock ? h("div", { style: { color: "#f87171", fontSize: 10, lineHeight: 1.45 } }, "⚠ " + orderBlock) : null,
+        manualCopy
+          ? h("textarea", {
+              readOnly: true, value: manualCopy, onFocus: (e) => e.target.select(),
+              style: { width: "100%", boxSizing: "border-box", minHeight: 54, background: "#111827", color: "#fde68a", border: "2px dashed #facc15", fontFamily: MONO, fontSize: 11 },
+            })
+          : null,
+        h(
+          "div",
+          { style: { color: "#64748b", fontSize: 10, lineHeight: 1.45 } },
+          isTextQ
+            ? "Tu respuesta llega a la sesión en cuanto la envías."
+            : canCommand
+              ? "La orden llega a la sesión en su siguiente herramienta o al terminar el turno."
+              : "Modo nube: los botones copian la instrucción dirigida a este operador.",
+        ),
+      ),
     );
   }
 
   const controls = isLive
-    ? h(
-        "div",
-        { style: Object.assign({}, PANEL, { position: "absolute", right: 10, bottom: 10, padding: "10px 14px", textAlign: "center" }) },
-        h("div", { style: { color: mode === "live" ? "#22c55e" : "#f59e0b", fontWeight: 900, fontSize: 18, textShadow: SHADOW_TEXT } }, mode === "live" ? "● LIVE" : "…"),
-        h("div", { style: { color: "#94a3b8", fontSize: 10, marginTop: 2 } }, mode === "live" ? "bridge local conectado" : "conectando al bridge"),
-      )
+    ? null
     : h(
         "div",
         { style: { position: "absolute", right: 10, bottom: 10, display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 6 } },
@@ -3056,34 +3243,44 @@ export default function PixelFactory() {
         ),
       );
 
+  // The factory takes the top of the screen at its natural aspect (capped); the panel below gets the rest.
+  const stageH = Math.max(narrow ? 200 : 240, engine.fittedHeight(stageW, Math.round(viewH * (narrow ? 0.5 : 0.58))));
+  const leftCol = h("div", { key: "left", style: { display: "flex", flexDirection: "column", gap: 8, minHeight: 0, minWidth: 0 } }, xpPanel, questPanel);
+  const dock = h(
+    "div",
+    {
+      style: narrow
+        ? { flex: 1, minHeight: 0, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8, padding: 8 }
+        : { flex: 1, minHeight: 0, display: "grid", gridTemplateColumns: "300px minmax(0,1fr) 380px", gap: 8, padding: 8 },
+    },
+    narrow ? [h("div", { key: "s" }, sessionPanel), h("div", { key: "c" }, controlPanel), leftCol] : [leftCol, h("div", { key: "s", style: { display: "flex", minHeight: 0, minWidth: 0 } }, sessionPanel), h("div", { key: "c", style: { display: "flex", minHeight: 0, minWidth: 0 } }, controlPanel)],
+  );
+
   return h(
     "div",
     { style: ST.root },
     h(
       "div",
-      { ref: stageRef, style: ST.stage },
+      { ref: stageRef, style: Object.assign({}, ST.stage, { height: stageH }) },
       h("canvas", { ref: canvasRef, style: ST.canvas }),
+      topRight,
+      banner
+        ? h("div", { style: Object.assign({}, PANEL, { position: "absolute", top: 44, left: "50%", transform: "translateX(-50%)", padding: "6px 12px", maxWidth: "80%", background: "#312e81" }) }, banner)
+        : null,
+      toast
+        ? h(
+            "div",
+            {
+              style: Object.assign({}, PANEL, {
+                position: "absolute", top: banner ? 84 : 44, left: "50%", transform: "translateX(-50%)", padding: "6px 12px",
+                background: toast.ok ? "#14532d" : "#7f1d1d", fontWeight: 800, zIndex: 5,
+              }),
+            },
+            toast.text,
+          )
+        : null,
+      controls,
     ),
-    topRight,
-    banner
-      ? h("div", { style: Object.assign({}, PANEL, { position: "absolute", top: 44, left: "50%", transform: "translateX(-50%)", padding: "6px 12px", maxWidth: "80%", background: "#312e81" }) }, banner)
-      : null,
-    toast
-      ? h(
-          "div",
-          {
-            style: Object.assign({}, PANEL, {
-              position: "absolute", top: banner ? 84 : 44, left: "50%", transform: "translateX(-50%)", padding: "6px 12px",
-              background: toast.ok ? "#14532d" : "#7f1d1d", fontWeight: 800,
-            }),
-          },
-          toast.text,
-        )
-      : null,
-    narrow && agent && !inspMin
-      ? null
-      : h("div", { ref: hudRef, style: { position: "absolute", left: 10, bottom: 10, width: narrow ? 260 : 310, display: "flex", flexDirection: "column", gap: 8 } }, xpPanel, questPanel),
-    inspector,
-    narrow && agent && !inspMin ? null : controls,
+    dock,
   );
 }

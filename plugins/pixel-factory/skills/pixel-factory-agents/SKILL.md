@@ -1,6 +1,6 @@
 ---
 name: pixel-factory-agents
-description: Visualiza agentes (sesión principal, subagentes, planner/builder/reviewer) como una fábrica pixel art con cintas transportadoras, paquetes en cada handoff, inspector por operador y panel de control. En Claude Web/Desktop genera un artifact de React a partir de una plantilla fija inyectando solo los eventos JSON; en Claude Code levanta un bridge local que lee los logs en vivo y permite enviar órdenes, aprobar permisos y detener la línea desde el navegador. Úsala ante «fábrica pixel», «pixel factory», «visualiza los agentes», «muéstrame qué hacen mis subagentes», «dashboard de agentes en pixel art» o «replay de la sesión como fábrica».
+description: Visualiza agentes (sesión principal, subagentes, planner/builder/reviewer) como una fábrica pixel art con cintas transportadoras, paquetes en cada handoff, log de cada sesión y panel de control. En Claude Web/Desktop genera un artifact de React a partir de una plantilla fija inyectando solo los eventos JSON; en Claude Code levanta un bridge local que lee los logs en vivo y permite enviar órdenes, aprobar permisos, responder preguntas y detener la línea desde el navegador. Úsala ante «fábrica pixel», «pixel factory», «visualiza los agentes», «muéstrame qué hacen mis subagentes», «dashboard de agentes en pixel art» o «replay de la sesión como fábrica».
 ---
 
 # Pixel Factory · agentes como una fábrica pixel art
@@ -72,6 +72,29 @@ Opciones útiles:
 
 Para parar: `Ctrl+C` (borra `~/.claude/pixel-factory/bridge.json` y las colas).
 
+### Disposición
+
+La fábrica ocupa la parte de arriba (hasta el 58 % del alto de la ventana; las zonas sin operadores se estrechan a una
+franja con su rótulo en vertical). Debajo, a todo el ancho, tres columnas (apiladas con menos de 900 px):
+
+1. **FACTORY XP y QUEST LOG**: nivel de la fábrica y lista de operadores.
+2. **REGISTRO DE SESIÓN** del operador seleccionado: cabecera (nombre ✎, zona, rol, nivel y «Ahora: …»), la tira
+   **SEGUNDO PLANO**, la tira **TAREAS** (solo si la sesión usa `TodoWrite`/`TaskCreate`) y el log de la sesión.
+3. **CONTROL LOCAL**: tarjetas de permiso, de pregunta y de pregunta en texto, los botones y el campo de órdenes.
+
+**Log de la sesión (solo LIVE):** el bridge guarda en memoria las últimas 400 entradas de cada operador, sacadas de su
+log de Claude Code: tus prompts (`user`), el texto de Claude (`assistant`), cada herramienta con su detalle (el
+comando de Bash va redactado), los errores de herramientas, tus órdenes y respuestas desde el panel (`order`), los
+procesos en segundo plano (`bg`) y las preguntas detectadas (`question`). El pensamiento no se incluye. Todo pasa por
+el mismo `redact()` que el resto del bridge, se sirve solo por `GET /transcript` (con token) y nunca sale de la
+máquina: no va en el SSE, ni en la foto inicial, ni en `--export`. El panel lo pide cada 1,5 s solo para la estación
+seleccionada y con la pestaña visible. En replay, el log se construye con los eventos.
+
+**Segundo plano:** un Bash con `run_in_background`, un `Monitor` o un subagente en background cuentan como trabajo
+vivo hasta que llega su notificación de fin (o un `KillShell`/`TaskStop`, o 6 h sin noticias). La estación muestra
+«⚙N» junto a la máquina, la placa dice «… · N en segundo plano» y el panel lista cada proceso con su descripción
+(nunca el comando) y el tiempo que lleva.
+
 ### Panel de control (solo LIVE)
 
 - **ENVIAR / Enter**: la orden llega a la sesión como contexto adicional tras su siguiente herramienta, o al terminar el
@@ -91,9 +114,17 @@ Para parar: `Ctrl+C` (borra `~/.claude/pixel-factory/bridge.json` y las colas).
   varias, más «Otra respuesta» de texto libre) y espera hasta 45 s (`PIXEL_FACTORY_QUESTION_WAIT_MS`, máximo 80 s).
   RESPONDER se activa cuando todas tienen respuesta; si no respondes, la pregunta sale en la terminal como siempre.
   Funciona en cualquier modo de permisos, también en bypass.
+- **Preguntas en texto / TU RESPUESTA**: cuando la sesión principal termina el turno con una pregunta escrita (alguna
+  de sus 5 últimas líneas, fuera de bloques de código y URLs, lleva `?`) o con 2 o más opciones numeradas (`1.`, `2)`,
+  `**3.**`…), el hook `Stop` la muestra en el panel con un botón por opción (hasta 9) y un campo libre, y espera hasta
+  45 s (`PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS`, de 5 a 55 s). Tu respuesta le llega a Claude como continuación del turno.
+  Mientras espera, la terminal sigue «trabajando» y lo que escribas allí queda en cola; si no respondes, el turno
+  termina como siempre y contestas en la terminal. Los subagentes no esperan.
 - Si no hay ninguna pestaña del panel abierta, el hook no espera: permisos y preguntas van directos a la terminal.
+- **Límite:** los diálogos propios de la CLI (activar un plugin, confirmar `/reload-plugins`…) no se escriben en el log
+  ni disparan ningún hook, así que la fábrica no puede verlos ni responderlos.
 - **Nombres**: cada sesión aparece con su nombre de Claude Code (el de `/rename`, o si no el título automático). Con
-  el ✎ del inspector le pones un alias solo para la fábrica (Enter guarda, vacío vuelve al original); se guarda en
+  el ✎ del registro de sesión le pones un alias solo para la fábrica (Enter guarda, vacío vuelve al original); se guarda en
   `~/.claude/pixel-factory/names.json` y sobrevive a reinicios del bridge. No cambia el nombre de la sesión.
 - **DETENER LÍNEA**: si hay un permiso pendiente lo deniega e interrumpe; si no, deniega la siguiente herramienta y le
   pide a Claude que pare y espere.
@@ -118,6 +149,8 @@ curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
   -d '{"agentId":"main-1a2b3c4d","kind":"command","text":"Cuando acabes, ejecuta los tests"}' http://localhost:4321/command
 # Skills que puede usar un operador (las de su sesión; un subagente hereda las de la principal)
 curl -H "X-Factory-Token: $TOKEN" 'http://localhost:4321/skills?agentId=main-1a2b3c4d'
+# Log de la sesión: {entries: [{seq, ts, kind, text}], last}; con after=<last> solo lo nuevo
+curl -H "X-Factory-Token: $TOKEN" 'http://localhost:4321/transcript?agentId=main-1a2b3c4d&after=0'
 # Detener la línea
 curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
   -d '{"agentId":"main-1a2b3c4d","kind":"stop"}' http://localhost:4321/command
@@ -126,7 +159,9 @@ curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
 `kind` admite `command` (con `text`), `stop`, `approve`/`deny` (con `requestId` e `inputHash` de `approval`) y
 `rename` (con `text`, hasta 40 caracteres; vacío restaura el nombre original), y
 `answer` (los mismos más `answers`: `{"<texto de la pregunta>": "<etiqueta>" | ["<etiqueta>", …]}`; un texto que no
-sea una etiqueta cuenta como «Otra respuesta»).
+sea una etiqueta cuenta como «Otra respuesta»), y `reply` (con `requestId`, `inputHash` y `text`, de 1 a 2.000
+caracteres) para una pregunta en texto (`approval.kind = "text_question"`); `approve`/`deny`/`answer` sobre ella
+devuelven 409.
 
 ## Esquema de eventos
 
@@ -140,15 +175,17 @@ Cada evento es un objeto; solo `agentId` es obligatorio. Los campos ausentes con
 | `zone` | `planning` · `assembly` · `qa` | También acepta `planner`, `scout`, `builder`, `worker`, `reviewer`, `judge`; si falta se deduce de `role` |
 | `role` | string | Rol libre («planner», «builder backend», «juez»…) |
 | `state` | `idle` · `thinking` · `working` · `handoff` · `approval_needed` · `completed` | Animación del operador |
-| `currentTask` | string | Tarea actual (placa e inspector) |
+| `currentTask` | string | Tarea actual (placa y registro) |
 | `tool` | string | Herramienta en uso |
 | `toolDetail` | string | Detalle corto (fichero, comando descrito) |
 | `toAgentId` | string | En `handoff`: destinatario del paquete |
 | `xp` | número | XP acumulada (absoluta) |
-| `message` | string | Mensaje libre (registro e inspector) |
+| `message` | string | Mensaje libre (registro de sesión) |
 
 Opcionales que la plantilla también entiende: `avatar` (`robot` · `human` · `scientist` · `worker`), `tasks`
-(`[{label, status: "done"|"doing"|"todo"}]`, el checklist de producción), `packageLabel` (rótulo del paquete en la cinta),
+(`[{label, status: "done"|"doing"|"todo"}]`, la tira de tareas), `background` (`[{label, kind, since}]`, hasta 10
+procesos en segundo plano; `[]` los quita), `questionText` y `options` (en replay, una pregunta en texto con sus
+opciones, junto a `state: "approval_needed"`), `packageLabel` (rótulo del paquete en la cinta),
 `packageRoute` (`in` · `out`: un paquete que entra por el extremo izquierdo de la cinta hacia el operador o sale de
 él por el extremo derecho, a expedición, sin cambiar su estado), `xpDelta` (suma en vez de fijar), `removed: true`
 (retira al operador).
@@ -161,7 +198,7 @@ En vivo, el bridge saca paquetes en estos momentos (la foto inicial no los repro
 | El subagente termina | subagente → sesión | «informe» |
 | Mandas una orden desde el panel | entrada → operador (sobre) | «orden» |
 | Un `git commit` o `gh pr create` termina bien | operador → expedición | «commit» · «PR» |
-| Una tarea del checklist pasa a hecha | operador → expedición | la tarea, o «N tareas» |
+| Una tarea pasa a hecha | operador → expedición | la tarea, o «N tareas» |
 
 ```json
 [
@@ -188,6 +225,11 @@ El bridge y el hook juntos pueden hacer que Claude ejecute cosas, así que todo 
   HMAC de cada orden y de cada decisión.
 - React va vendorizado en `assets/vendor` (18.3.1, verificado contra el `integrity` de npm; `SHA256SUMS`) y la página
   local lleva CSP `script-src 'self'`: ningún CDN ve el token.
-- Del log solo salen metadatos: herramienta, ruta relativa, la `description` del Bash (o el comando redactado), el tipo y
-  la descripción del subagente, y en LIVE los primeros 140 caracteres del mensaje final de cada turno. Nunca contenidos
-  de ficheros, salidas de herramientas ni el texto de tus prompts.
+- Del log, a los eventos (SSE, foto inicial y export) solo salen metadatos: herramienta, ruta relativa, la
+  `description` del Bash (o el comando redactado), el tipo y la descripción del subagente, la descripción de los
+  procesos en segundo plano y en LIVE los primeros 140 caracteres del mensaje final de cada turno. Nunca contenidos de
+  ficheros ni salidas de herramientas.
+- El texto de la sesión (tus prompts y las respuestas de Claude) solo se sirve, redactado, por `GET /transcript` con
+  token, para el panel local; vive en memoria y desaparece al retirar el operador o parar el bridge.
+- La respuesta a una pregunta en texto va firmada con HMAC, ligada al `requestId` y al hash de la pregunta, y es de un
+  solo uso; llega a Claude como continuación del turno por el canal autenticado del propio usuario.

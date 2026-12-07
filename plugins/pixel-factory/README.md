@@ -2,7 +2,8 @@
 
 Visualiza la sesión principal y los subagentes de Claude Code como una fábrica pixel art: cada agente es un operador
 en su zona (laboratorio, ensamblaje o control de calidad), cada herramienta cambia su animación y cada delegación
-envía un paquete por la cinta. El inspector de cada operador muestra su tarea, su herramienta y su checklist.
+envía un paquete por la cinta. Debajo, el registro de cada sesión muestra su log real (tus prompts, el texto de
+Claude y cada herramienta), sus tareas y sus procesos en segundo plano.
 
 ## Instalación
 
@@ -19,7 +20,8 @@ Requiere Node 18 o superior. No tiene dependencias: React va incluido en el plug
   Lanza el bridge local en segundo plano y te pasa una URL `http://localhost:4321/#t=…`. Desde el panel puedes:
   - enviar una orden a cualquier sesión o subagente, con autocompletado de sus skills al escribir `/`;
   - aprobar o denegar permisos (APROBAR LOTE / DENEGAR);
-  - responder preguntas de selección (`AskUserQuestion`);
+  - responder preguntas de selección (`AskUserQuestion`) y las preguntas que Claude deja escritas al final del turno
+    (con o sin opciones numeradas);
   - detener la línea.
 - **Replay (Claude Web / Desktop):** la skill genera un artifact de React a partir de una plantilla fija, inyectando
   solo los eventos JSON. Con el array vacío reproduce una demo.

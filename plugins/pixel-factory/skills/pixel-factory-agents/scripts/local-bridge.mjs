@@ -233,12 +233,18 @@ function standalonePage(events) {
 
 const EXPORT_FIELDS = [
   "t", "agentId", "name", "zone", "role", "avatar", "state", "currentTask", "tool", "toolDetail", "toAgentId", "toName",
-  "packageLabel", "packageRoute", "xp", "xpDelta", "tasks", "removed",
+  "packageLabel", "packageRoute", "xp", "xpDelta", "tasks", "background", "removed",
 ];
 function cleanExportValue(key, v) {
   if (typeof v === "string") return v.slice(0, 400);
   if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
   if (typeof v === "boolean") return v;
+  if (key === "background" && Array.isArray(v)) {
+    return v
+      .slice(0, BG_MAX)
+      .filter((b) => b && typeof b === "object")
+      .map((b) => ({ label: clip(b.label, 60), kind: clip(b.kind, 20), since: Number.isFinite(b.since) ? b.since : 0 }));
+  }
   if (key === "tasks" && Array.isArray(v)) {
     return v
       .slice(0, 30)
@@ -325,6 +331,9 @@ const DEMO_SKILLS = new Map(
 );
 
 const MAX_SKILLS = 1000;
+const TRANSCRIPT_MAX = 400;
+const BG_MAX = 10;
+const BG_STALE_MS = 6 * 3600e3;
 // Skills the model sees but whose description reserves them for a line the user types in the terminal.
 const USER_ONLY_RE = /never call it yourself|only a line that the user types|solo (?:la|lo) (?:arranca|inicia) (?:una línea|el usuario)/i;
 /**
@@ -582,6 +591,7 @@ function createFactory(o, token) {
     F.agents.delete(id);
     F.meta.delete(id);
     F.skills.delete(id);
+    F.transcript.delete(id);
     F.broadcast({ agentId: id, removed: true });
   };
   F.snapshot = () => ({ agents: [...F.agents.values()].map((a) => ({ ...a })), log: F.ring.slice(-30) });
@@ -595,6 +605,23 @@ function createFactory(o, token) {
     const body = JSON.stringify({ requestId: p.requestId, decision, inputHash: p.inputHash, interrupt, extra, ts, mac });
     fs.writeFileSync(path.join(DECISIONS_DIR, `${p.requestId}.json`), body, { flag: "wx", mode: 0o600 });
     F.pending.delete(p.requestId);
+  };
+  /**
+   * agentId -> recent session log entries ({seq, ts, kind, text}). Free text lives only here: it is served by the
+   * token-protected /transcript endpoint, never broadcast over SSE, put in the snapshot or exported.
+   */
+  F.transcript = new Map();
+  F.tseq = 0;
+  F.log = (agentId, kind, text, ts) => {
+    const t = redact(String(text || "")).trim();
+    if (!t) return;
+    let ring = F.transcript.get(agentId);
+    if (!ring) {
+      ring = [];
+      F.transcript.set(agentId, ring);
+    }
+    ring.push({ seq: ++F.tseq, ts: Number.isFinite(ts) ? ts : Date.now(), kind, text: t });
+    if (ring.length > TRANSCRIPT_MAX) ring.splice(0, ring.length - TRANSCRIPT_MAX);
   };
   /** agentId -> Map(name -> skill). Fed by the session logs; served only to the authenticated page. */
   F.skills = new Map();
@@ -664,6 +691,37 @@ function createTailer(o, F) {
     const a = F.agents.get(id);
     return a ? a.xp : 0;
   }
+  const tsOf = (obj) => {
+    const t = Date.parse(obj && obj.timestamp);
+    return Number.isFinite(t) ? t : Date.now();
+  };
+  /** Background work (run_in_background shells, Monitor, background agents) still running for this file. */
+  function emitBackground(f, silent) {
+    const now = Date.now();
+    for (const [k, b] of f.bg) if (now - b.since > BG_STALE_MS) f.bg.delete(k);
+    const list = [...f.bg.values()].slice(-BG_MAX).map((b) => ({ label: b.label, kind: b.kind, since: b.since }));
+    F.upsert(f.agentId, { background: list }, { silent });
+  }
+  function endBackground(f, key, status, ts, silent) {
+    let id = f.bg.has(key) ? key : null;
+    if (!id) for (const [k, b] of f.bg) if (b.taskId && b.taskId === key) id = k;
+    if (!id) return false;
+    const b = f.bg.get(id);
+    f.bg.delete(id);
+    const mark = status === "completed" ? "✓ terminó" : status === "killed" ? "■ detenido" : `✗ ${status || "falló"}`;
+    F.log(f.agentId, "bg", `${mark}: ${b.label}`, ts);
+    emitBackground(f, silent);
+    return true;
+  }
+  function onTaskNotification(f, text, ts, silent) {
+    const tag = (name) => {
+      const m = new RegExp(`<${name}>([^<]{1,200})</${name}>`).exec(text);
+      return m ? m[1].trim() : "";
+    };
+    const status = tag("status").toLowerCase();
+    const toolUseId = tag("tool-use-id");
+    if (!(toolUseId && endBackground(f, toolUseId, status, ts, silent))) endBackground(f, tag("task-id"), status, ts, silent);
+  }
   function humanPrompt(f, silent) {
     F.upsert(
       f.agentId,
@@ -689,6 +747,20 @@ function createTailer(o, F) {
     const input = b.input && typeof b.input === "object" ? b.input : {};
     const d = describeTool(name, input, f.cwd);
     const fields = { state: d.state, currentTask: d.task, tool: d.toolLabel, toolDetail: d.detail, message: "", xp: xpOf(f.agentId) + 2 };
+    if (name === "Bash") {
+      const desc = input.description ? `${oneLine(input.description)}\n` : "";
+      F.log(f.agentId, "tool", `Bash: ${desc}$ ${clip(String(input.command || ""), 1200)}`, f.lineTs);
+    } else {
+      F.log(f.agentId, "tool", `${d.toolLabel}${d.detail ? ": " + d.detail : ""}`, f.lineTs);
+    }
+    if (typeof b.id === "string" && (input.run_in_background === true || name === "Monitor")) {
+      const label = clip(oneLine(input.description || input.prompt || name), 60);
+      f.pendingBg.set(b.id, { label, kind: name === "Bash" ? "shell" : name === "Agent" || name === "Task" ? "agente" : clip(name.toLowerCase(), 20) });
+      if (f.pendingBg.size > 50) f.pendingBg.delete(f.pendingBg.keys().next().value);
+    }
+    if ((name === "KillShell" || name === "TaskStop") && (input.shell_id || input.task_id)) {
+      f.killByToolUse.set(b.id, String(input.shell_id || input.task_id));
+    }
     const ship = shipLabelFor(name, input);
     if (ship && typeof b.id === "string") f.shipByToolUse.set(b.id, ship);
     const finished = [];
@@ -747,6 +819,7 @@ function createTailer(o, F) {
       }
       return;
     }
+    f.lineTs = tsOf(obj);
     if (obj.type === "attachment" && obj.attachment && obj.attachment.type === "skill_listing") {
       F.applySkillListing(f.agentId, obj.attachment);
       return;
@@ -756,8 +829,16 @@ function createTailer(o, F) {
     if (!msg || typeof msg !== "object") return;
     if (obj.type === "user") {
       const c = msg.content;
+      if (obj.origin && obj.origin.kind === "task-notification") {
+        onTaskNotification(f, contentText(c), f.lineTs, silent);
+        return;
+      }
       if (typeof c === "string") {
-        if (isHumanText(c)) humanPrompt(f, silent);
+        if (/^\s*<task-notification>/.test(c)) onTaskNotification(f, c, f.lineTs, silent);
+        else if (isHumanText(c)) {
+          F.log(f.agentId, "user", clip(c, 2000), f.lineTs);
+          humanPrompt(f, silent);
+        }
         return;
       }
       if (!Array.isArray(c)) return;
@@ -773,9 +854,24 @@ function createTailer(o, F) {
           }
           const ship = f.shipByToolUse.get(b.tool_use_id);
           if (ship) f.shipByToolUse.delete(b.tool_use_id);
+          const bgStart = f.pendingBg.get(b.tool_use_id);
+          if (bgStart) f.pendingBg.delete(b.tool_use_id);
+          const killed = f.killByToolUse.get(b.tool_use_id);
+          if (killed) f.killByToolUse.delete(b.tool_use_id);
+          if (b.is_error) F.log(f.agentId, "error", clip(oneLine(contentText(b.content)), 300), f.lineTs);
+          else if (bgStart) {
+            const r = obj.toolUseResult && typeof obj.toolUseResult === "object" ? obj.toolUseResult : {};
+            const taskId = clip(r.backgroundTaskId || r.taskId || r.agentId || "", 80);
+            f.bg.set(b.tool_use_id, { ...bgStart, taskId, since: f.lineTs });
+            F.log(f.agentId, "bg", `▶ en segundo plano (${bgStart.kind}): ${bgStart.label}`, f.lineTs);
+            emitBackground(f, silent);
+          } else if (killed) endBackground(f, killed, "killed", f.lineTs, silent);
           if (b.is_error) F.upsert(f.agentId, { message: "La herramienta devolvió un error" }, { silent });
           else if (ship && !silent) F.upsert(f.agentId, { packageRoute: "out", packageLabel: ship, message: ship === "PR" ? "PR creada" : "Commit creado" });
-        } else if (b.type === "text" && isHumanText(b.text)) human = true;
+        } else if (b.type === "text" && isHumanText(b.text)) {
+          human = true;
+          F.log(f.agentId, "user", clip(b.text, 2000), f.lineTs);
+        }
       }
       if (human) humanPrompt(f, silent);
       return;
@@ -785,6 +881,7 @@ function createTailer(o, F) {
       let sawTool = false;
       for (const b of blocks) {
         if (!b || typeof b !== "object") continue;
+        if (b.type === "text" && typeof b.text === "string") F.log(f.agentId, "assistant", clip(b.text, 4000), f.lineTs);
         if (b.type === "tool_use") {
           sawTool = true;
           onToolUse(f, b, silent);
@@ -863,6 +960,7 @@ function createTailer(o, F) {
     if (!st) return;
     Object.assign(f, {
       offset: st.size, partialBuf: Buffer.alloc(0), cwd: "", tasks: [], taskByToolUse: new Map(), taskById: new Map(), shipByToolUse: new Map(),
+      bg: new Map(), pendingBg: new Map(), killByToolUse: new Map(), lineTs: Date.now(),
       finishedEmitted: false, badLines: 0, mtimeMs: st.mtimeMs, metaMtime: 0, title: "", titleFromName: false,
     });
     files.set(f.path, f);
@@ -1108,7 +1206,20 @@ function startDemo(F) {
         await new Promise((r) => setTimeout(r, Math.max(0, (t - prev) * 1000)));
         prev = t;
         const { t: _t, agentId, ...fields } = ev;
-        if (fields.state === "approval_needed" && Array.isArray(fields.questions)) {
+        const id = String(agentId);
+        if (fields.tool) F.log(id, "tool", `${fields.tool}${fields.toolDetail ? ": " + fields.toolDetail : ""}`);
+        else if (fields.currentTask && fields.state !== "approval_needed") F.log(id, "assistant", fields.currentTask);
+        if (fields.message) F.log(id, fields.packageRoute === "out" ? "bg" : "assistant", fields.message);
+        if (fields.state === "approval_needed" && typeof fields.questionText === "string") {
+          const options = Array.isArray(fields.options) ? fields.options.filter((x) => typeof x === "string").slice(0, 9) : [];
+          fields.approval = {
+            requestId: `demo-${crypto.randomUUID().slice(0, 8)}`, kind: "text_question", tool: "", text: fields.questionText, options,
+            input: "", truncated: false, inputHash: "demo", expiresAt: Date.now() + 45000,
+          };
+          F.log(id, "assistant", fields.questionText);
+          delete fields.questionText;
+          delete fields.options;
+        } else if (fields.state === "approval_needed" && Array.isArray(fields.questions)) {
           const questions = sanitizeQuestions(fields.questions);
           delete fields.questions;
           fields.approval = {
@@ -1121,7 +1232,7 @@ function startDemo(F) {
             input: JSON.stringify({ command: fields.toolDetail || "" }, null, 2), truncated: false, inputHash: "demo", expiresAt: Date.now() + 20000,
           };
         }
-        F.upsert(String(agentId), fields);
+        F.upsert(id, fields);
       }
       await new Promise((r) => setTimeout(r, 6000));
       for (const id of [...F.agents.keys()]) F.remove(id);
@@ -1203,8 +1314,8 @@ function startServer(o, F, tailer, token) {
 
   function handleCommand(body) {
     const kind = body.kind;
-    if (!["command", "approve", "deny", "stop", "answer", "rename"].includes(kind)) {
-      throw new HttpError(400, "kind debe ser command, approve, deny, stop, answer o rename");
+    if (!["command", "approve", "deny", "stop", "answer", "reply", "rename"].includes(kind)) {
+      throw new HttpError(400, "kind debe ser command, approve, deny, stop, answer, reply o rename");
     }
     const agentId = clip(body.agentId, 80);
     const a = F.agents.get(agentId);
@@ -1221,10 +1332,14 @@ function startServer(o, F, tailer, token) {
       F.upsert(agentId, { name: a.baseName || a.name || agentId });
       return { ok: true, message: name ? `Ahora se llama «${name}» en la fábrica` : "Nombre original restaurado" };
     }
-    if (kind === "command" && (!text || text.length > 2000)) throw new HttpError(400, "La orden debe tener entre 1 y 2000 caracteres");
+    if ((kind === "command" || kind === "reply") && (!text || text.length > 2000)) throw new HttpError(400, "El texto debe tener entre 1 y 2000 caracteres");
     const m = F.meta.get(agentId);
     if (o.demo || !m) {
-      if (kind === "answer") {
+      if (kind === "reply") {
+        if (!a.approval || a.approval.kind !== "text_question") throw new HttpError(409, "No hay una pregunta pendiente");
+        F.log(agentId, "order", `Tu respuesta: ${text}`);
+        F.upsert(agentId, { state: "thinking", currentTask: "Respuesta recibida (demo)", message: clip(text, 140) });
+      } else if (kind === "answer") {
         if (!a.approval || a.approval.kind !== "question") throw new HttpError(409, "No hay una pregunta pendiente");
         const ans = normalizeAnswers(a.approval.questions, body.answers);
         F.upsert(agentId, { state: "thinking", currentTask: "Respuesta recibida (demo)", message: clip(Object.values(ans).join(" · "), 140) });
@@ -1234,6 +1349,7 @@ function startServer(o, F, tailer, token) {
       } else if (kind === "stop") {
         F.upsert(agentId, { state: "idle", currentTask: "Línea detenida (demo)", tool: "", toolDetail: "" });
       } else {
+        F.log(agentId, "order", `Orden desde la planta: ${text}`);
         F.upsert(agentId, { message: `Orden recibida (demo): ${clip(text, 100)}`, packageRoute: "in", packageLabel: "orden" });
       }
       return { ok: true, message: "Modo demo: orden simulada" };
@@ -1247,13 +1363,28 @@ function startServer(o, F, tailer, token) {
       }
       if (String(body.inputHash || "") !== p.inputHash) throw new HttpError(409, "La pregunta cambió: vuelve a leerla");
       const answers = normalizeAnswers(p.questions, body.answers);
+      F.log(agentId, "order", `Tu respuesta: ${Object.entries(answers).map(([q, v]) => `${clip(q, 60)} → ${v}`).join(" · ")}`);
       F.writeDecision(p, "answer", false, JSON.stringify(answers));
+      F.upsert(agentId, { state: "thinking", currentTask: "Respuesta enviada desde la planta", tool: "", toolDetail: "", message: "" });
+      return { ok: true, message: "Respuesta enviada: la sesión continúa" };
+    }
+    if (kind === "reply") {
+      const p = F.pending.get(clip(body.requestId, 80));
+      if (!p || p.agentId !== agentId || p.kind !== "text_question") throw new HttpError(409, "No hay una pregunta pendiente con ese id");
+      if (Date.now() > p.expiresAt) {
+        F.pending.delete(p.requestId);
+        throw new HttpError(410, "Plazo vencido: responde en la terminal");
+      }
+      if (String(body.inputHash || "") !== p.inputHash) throw new HttpError(409, "La pregunta cambió: vuelve a leerla");
+      F.writeDecision(p, "reply", false, text);
+      F.log(agentId, "order", `Tu respuesta: ${text}`);
       F.upsert(agentId, { state: "thinking", currentTask: "Respuesta enviada desde la planta", tool: "", toolDetail: "", message: "" });
       return { ok: true, message: "Respuesta enviada: la sesión continúa" };
     }
     if (kind === "approve" || kind === "deny") {
       const p = F.pending.get(clip(body.requestId, 80));
       if (p && p.kind === "question") throw new HttpError(409, "Es una pregunta: elige las respuestas y pulsa RESPONDER");
+      if (p && p.kind === "text_question") throw new HttpError(409, "Es una pregunta: responde con una opción o con texto");
       if (!p || p.agentId !== agentId) throw new HttpError(409, "No hay una aprobación pendiente con ese id");
       if (Date.now() > p.expiresAt) {
         F.pending.delete(p.requestId);
@@ -1278,6 +1409,7 @@ function startServer(o, F, tailer, token) {
     const redirected = m.kind === "sub" && m.finished;
     const target = m.kind === "sub" && !m.finished ? m.subId : "main";
     F.appendInbox(m.sessionId, { id: crypto.randomUUID(), ts: Date.now(), kind, text: kind === "stop" ? "" : text, target, targetName: a.name });
+    F.log(agentId, "order", kind === "stop" ? "DETENER LÍNEA en cola" : `Orden desde la planta (en cola): ${text}`);
     F.upsert(
       agentId,
       kind === "stop" ? { message: "Orden DETENER LÍNEA en cola" } : { message: `Orden en cola: ${clip(text, 100)}`, packageRoute: "in", packageLabel: "orden" },
@@ -1291,7 +1423,7 @@ function startServer(o, F, tailer, token) {
 
   function handleHookEvent(body) {
     const ev = body.event;
-    if (ev === "permission_request" || ev === "question_request" || ev === "notification" || ev === "delivered") {
+    if (ev === "permission_request" || ev === "question_request" || ev === "text_question" || ev === "notification" || ev === "delivered") {
       const sessionId = clip(body.sessionId, 64);
       if (!SESSION_RE.test(sessionId)) throw new HttpError(400, "sessionId inválido");
       const agentId = tailer ? tailer.resolveAgent(sessionId, clip(body.agentId, 64)) : null;
@@ -1310,6 +1442,27 @@ function startServer(o, F, tailer, token) {
       const requestId = crypto.randomUUID();
       // watchers = open panels; with none, the hook skips waiting and the terminal asks right away.
       const watchers = F.clients.size;
+      if (ev === "text_question") {
+        // A question Claude asked in plain text at the end of its turn; the Stop hook waits for a reply.
+        const text = typeof body.text === "string" ? body.text.slice(0, 4000).trim() : "";
+        if (!text) throw new HttpError(400, "text vacío");
+        const inputHash = clip(body.inputHash, 128);
+        if (!/^[a-f0-9]{64}$/.test(inputHash)) throw new HttpError(400, "inputHash inválido");
+        const options = (Array.isArray(body.options) ? body.options : [])
+          .filter((x) => typeof x === "string" && x.trim())
+          .slice(0, 9)
+          .map((x) => clip(oneLine(x), 80));
+        const waitMs = Math.min(55000, Math.max(5000, Number.isFinite(body.waitMs) ? Math.round(body.waitMs) : 45000));
+        const p = { requestId, sessionId, agentId, inputHash, truncated: false, kind: "text_question", expiresAt: Date.now() + waitMs };
+        F.pending.set(requestId, p);
+        F.upsert(agentId, {
+          state: "approval_needed", currentTask: "Pregunta en el chat", tool: "", toolDetail: "",
+          message: "Pregunta pendiente: responde en la planta o en la terminal",
+          approval: { requestId, kind: "text_question", tool: "", text, options, input: "", truncated: false, inputHash, expiresAt: p.expiresAt },
+        });
+        F.log(agentId, "question", options.length ? `Pregunta con ${options.length} opciones: responde en la planta` : "Pregunta pendiente: responde en la planta");
+        return { ok: true, requestId, watchers };
+      }
       if (ev === "question_request") {
         const questions = sanitizeQuestions(body.questions);
         if (!questions.length) throw new HttpError(400, "questions vacío o inválido");
@@ -1350,7 +1503,7 @@ function startServer(o, F, tailer, token) {
         F.pending.delete(p.requestId);
         const a = F.agents.get(p.agentId);
         if (a && a.approval && a.approval.requestId === p.requestId) {
-          const what = p.kind === "question" ? "la pregunta se responde" : "el permiso se decide";
+          const what = p.kind === "question" || p.kind === "text_question" ? "la pregunta se responde" : "el permiso se decide";
           F.upsert(p.agentId, { approval: { ...a.approval, expired: true }, message: `Sin respuesta en la planta: ${what} en la terminal` });
         }
       }
@@ -1389,6 +1542,14 @@ function startServer(o, F, tailer, token) {
         F.clients.delete(res);
       });
       return undefined;
+    }
+    if (route === "GET /transcript") {
+      const agentId = clip(url.searchParams.get("agentId"), 80);
+      if (!F.agents.has(agentId)) return json(res, 404, { error: "Operador desconocido" });
+      const after = Number(url.searchParams.get("after"));
+      const ring = F.transcript.get(agentId) || [];
+      const entries = Number.isFinite(after) && after > 0 ? ring.filter((e) => e.seq > after) : ring;
+      return json(res, 200, { entries, last: F.tseq }, { "Cache-Control": "no-store" });
     }
     if (route === "GET /skills") {
       const agentId = clip(url.searchParams.get("agentId"), 80);

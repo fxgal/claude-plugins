@@ -395,6 +395,22 @@
     "message": ""
   },
   {
+    "t": 11.8,
+    "agentId": "builder-3",
+    "name": "Operaria Gamma",
+    "zone": "assembly",
+    "role": "worker",
+    "avatar": "worker",
+    "background": [
+      {
+        "label": "Tests de UI (vitest --watch)",
+        "kind": "shell",
+        "since": 0
+      }
+    ],
+    "message": "Tests de UI lanzados en segundo plano"
+  },
+  {
     "t": 12.5,
     "agentId": "builder-4",
     "name": "Operario Delta",
@@ -604,6 +620,16 @@
     "xp": 70
   },
   {
+    "t": 24.5,
+    "agentId": "builder-3",
+    "name": "Operaria Gamma",
+    "zone": "assembly",
+    "role": "worker",
+    "avatar": "worker",
+    "background": [],
+    "message": "✓ terminó: Tests de UI (vitest --watch)"
+  },
+  {
     "t": 25.5,
     "agentId": "reviewer-1",
     "name": "Inspectora Zeta",
@@ -702,6 +728,22 @@
     "message": ""
   },
   {
+    "t": 29.5,
+    "agentId": "builder-2",
+    "name": "Soporte Beta",
+    "zone": "assembly",
+    "role": "builder",
+    "avatar": "robot",
+    "state": "approval_needed",
+    "currentTask": "Pregunta en el chat",
+    "questionText": "El esquema ya está migrado. ¿Cómo sigo?\n\n1. Añadir índices a invoices\n2. Pasar a la pantalla de facturas\n3. Parar aquí y abrir la PR",
+    "options": [
+      "1. Añadir índices a invoices",
+      "2. Pasar a la pantalla de facturas",
+      "3. Parar aquí y abrir la PR"
+    ]
+  },
+  {
     "t": 31,
     "agentId": "judge-1",
     "name": "Juez Omega",
@@ -764,6 +806,17 @@
     "packageRoute": "out",
     "packageLabel": "PR",
     "message": "PR creada"
+  },
+  {
+    "t": 34.5,
+    "agentId": "builder-2",
+    "name": "Soporte Beta",
+    "zone": "assembly",
+    "role": "builder",
+    "avatar": "robot",
+    "state": "completed",
+    "currentTask": "Respuesta recibida: índices añadidos",
+    "message": ""
   },
   {
     "t": 35,

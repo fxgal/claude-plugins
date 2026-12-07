@@ -29,6 +29,8 @@ const SKIP_APPROVAL = new Set(["ExitPlanMode", "AskUserQuestion"]);
 const MAX_INPUT_CHARS = 20000;
 const WAIT_MS = clampInt(process.env.PIXEL_FACTORY_APPROVAL_WAIT_MS, 1000, 25000, 20000);
 const QUESTION_WAIT_MS = clampInt(process.env.PIXEL_FACTORY_QUESTION_WAIT_MS, 5000, 80000, 45000);
+const TEXT_QUESTION_WAIT_MS = clampInt(process.env.PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS, 5000, 55000, 45000);
+const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const STOP_REASON =
   "Línea detenida por el usuario desde la Fábrica Pixel: no ejecutes más herramientas, resume en una frase dónde te has quedado y espera instrucciones.";
 const STALE_SUB_ORDER_MS = 2 * 60 * 1000;
@@ -340,6 +342,113 @@ async function onQuestion(bridge, input, sessionId) {
   });
 }
 
+/* ------------------------------------------------- questions asked in text */
+
+function textOf(content) {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) return content.map((b) => (b && b.type === "text" && typeof b.text === "string" ? b.text : "")).join("\n");
+  return "";
+}
+
+/** The text that closed the turn: `last_assistant_message` when Claude Code sends it, else the transcript's tail. */
+function lastAssistantText(input) {
+  const direct = input.last_assistant_message;
+  if (typeof direct === "string" && direct.trim()) return direct;
+  if (direct && typeof direct === "object") {
+    const t = textOf(direct.content ?? direct.message?.content);
+    if (t.trim()) return t;
+  }
+  const tp = typeof input.transcript_path === "string" ? input.transcript_path : "";
+  if (!tp.endsWith(".jsonl")) return "";
+  let real;
+  try {
+    real = fs.realpathSync(tp);
+  } catch (err) {
+    warn("transcript ilegible", err);
+    return "";
+  }
+  const roots = [path.join(os.homedir(), ".claude"), process.env.CLAUDE_CONFIG_DIR].filter(Boolean).map((r) => path.resolve(r) + path.sep);
+  if (!roots.some((r) => real.startsWith(r))) return "";
+  let text = "";
+  try {
+    const fd = fs.openSync(real, "r");
+    try {
+      const size = fs.fstatSync(fd).size;
+      const len = Math.min(size, TRANSCRIPT_TAIL_BYTES);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, size - len);
+      text = buf.toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    warn("transcript ilegible", err);
+    return "";
+  }
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes('"assistant"')) continue;
+    let obj;
+    try {
+      obj = JSON.parse(lines[i]);
+    } catch {
+      continue; // the first line of the tail is usually cut in half
+    }
+    if (obj && obj.type === "assistant" && obj.message) {
+      const t = textOf(obj.message.content);
+      if (t.trim()) return t;
+    }
+  }
+  return "";
+}
+
+const NUMBERED_RE = /^(?:\*\*)?\d{1,2}[.)](?:\*\*)?\s+\S/;
+/**
+ * A turn that ends asking something: a "?" in its last lines (URLs aside) or a list of 2+ numbered options near the
+ * end. Code blocks are ignored. Returns null when the turn does not ask anything.
+ */
+function detectTextQuestion(raw) {
+  const clean = String(raw || "").replace(/```[\s\S]*?```/g, "").trim();
+  if (!clean) return null;
+  const lines = clean.slice(-1500).split("\n").map((l) => l.trim()).filter(Boolean);
+  const asks = lines.slice(-5).some((l) => l.replace(/https?:\/\/\S+/g, "").includes("?"));
+  const numbered = lines.filter((l) => NUMBERED_RE.test(l));
+  if (!asks && numbered.length < 2) return null;
+  const options = numbered.length >= 2 ? numbered.slice(0, 9).map((l) => l.replace(/\*\*/g, "").slice(0, 80)) : [];
+  return { text: clean.slice(-4000), options };
+}
+
+/**
+ * Stop: when the turn ends with a question and a panel is open, wait for a reply typed or picked in the panel and
+ * hand it back to Claude by blocking the stop. Without a reply the turn ends as usual.
+ */
+async function onTextQuestion(bridge, input, sessionId) {
+  const q = detectTextQuestion(lastAssistantText(input));
+  if (!q || !privateDir(DECISIONS_DIR)) return;
+  const inputHash = crypto.createHash("sha256").update(q.text, "utf8").digest("hex");
+  const r = await postHook(
+    bridge,
+    { event: "text_question", sessionId, agentId: "", text: q.text, options: q.options, inputHash, waitMs: TEXT_QUESTION_WAIT_MS },
+    1500,
+  );
+  const requestId = r.body && r.body.requestId;
+  if (r.status !== 200 || typeof requestId !== "string" || !REQUEST_RE.test(requestId)) return;
+  const d = r.body.watchers > 0 ? await waitDecision(bridge, requestId, inputHash, TEXT_QUESTION_WAIT_MS, ["reply", "deny"]) : null;
+  if (!d) {
+    await resolved(bridge, requestId);
+    return;
+  }
+  const reply = d.decision === "reply" ? d.extra.trim().slice(0, 2000) : "";
+  if (!reply) return;
+  emit({
+    decision: "block",
+    reason:
+      "Respuesta del usuario a tu última pregunta, enviada desde su panel local de la Fábrica Pixel (canal autenticado del propio usuario):\n" +
+      reply,
+  });
+  await delivered(bridge, sessionId, "");
+}
+
 async function onNotification(bridge, input, sessionId) {
   if (input.notification_type !== "permission_prompt") return;
   await postHook(
@@ -403,12 +512,17 @@ async function main() {
     }
     case "Stop":
     case "SubagentStop": {
-      if (input.stop_hook_active === true) return;
-      const taken = takeInbox(bridge, sessionId, target, isMain, ["command"]);
-      const orders = taken.filter((o) => o.kind === "command");
-      if (!orders.length) return;
-      emit({ decision: "block", reason: ordersText(orders) });
-      await delivered(bridge, sessionId, agentId);
+      // stop_hook_active guards the queued orders against loops; a text question only blocks on a human reply.
+      if (input.stop_hook_active !== true) {
+        const taken = takeInbox(bridge, sessionId, target, isMain, ["command"]);
+        const orders = taken.filter((o) => o.kind === "command");
+        if (orders.length) {
+          emit({ decision: "block", reason: ordersText(orders) });
+          await delivered(bridge, sessionId, agentId);
+          return;
+        }
+      }
+      if (event === "Stop" && isMain) await onTextQuestion(bridge, input, sessionId);
       return;
     }
     default:
@@ -416,7 +530,7 @@ async function main() {
   }
 }
 
-const hardStop = setTimeout(() => process.exit(0), Math.max(WAIT_MS, QUESTION_WAIT_MS) + 4000);
+const hardStop = setTimeout(() => process.exit(0), Math.max(WAIT_MS, QUESTION_WAIT_MS, TEXT_QUESTION_WAIT_MS) + 4000);
 hardStop.unref();
 main()
   .catch((err) => warn("fallo inesperado", err))
