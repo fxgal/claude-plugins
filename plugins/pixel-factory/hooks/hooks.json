@@ -1,0 +1,85 @@
+{
+  "description": "Pixel Factory: inert unless a local bridge is running (bridge.json present); then delivers orders, approvals and answers from the panel.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.claude/pixel-factory/bridge.json\" ] || node \"${CLAUDE_PLUGIN_ROOT}/skills/pixel-factory-agents/scripts/hook.mjs\"",
+            "timeout": 90
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.claude/pixel-factory/bridge.json\" ] || node \"${CLAUDE_PLUGIN_ROOT}/skills/pixel-factory-agents/scripts/hook.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.claude/pixel-factory/bridge.json\" ] || node \"${CLAUDE_PLUGIN_ROOT}/skills/pixel-factory-agents/scripts/hook.mjs\"",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.claude/pixel-factory/bridge.json\" ] || node \"${CLAUDE_PLUGIN_ROOT}/skills/pixel-factory-agents/scripts/hook.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.claude/pixel-factory/bridge.json\" ] || node \"${CLAUDE_PLUGIN_ROOT}/skills/pixel-factory-agents/scripts/hook.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.claude/pixel-factory/bridge.json\" ] || node \"${CLAUDE_PLUGIN_ROOT}/skills/pixel-factory-agents/scripts/hook.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -f \"$HOME/.claude/pixel-factory/bridge.json\" ] || node \"${CLAUDE_PLUGIN_ROOT}/skills/pixel-factory-agents/scripts/hook.mjs\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

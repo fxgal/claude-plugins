@@ -1,0 +1,14 @@
+{
+  "name": "fxgal-plugins",
+  "owner": {
+    "name": "fxgal"
+  },
+  "description": "Claude Code plugins by fxgal",
+  "plugins": [
+    {
+      "name": "pixel-factory",
+      "source": "./plugins/pixel-factory",
+      "description": "Agents as a pixel-art factory: replay artifact plus a live local bridge with orders, approvals and questions"
+    }
+  ]
+}
