@@ -16,6 +16,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import readline from "node:readline";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
@@ -311,6 +312,107 @@ function hostOf(url) {
     return "";
   }
 }
+/* ---------------------------------------------------------------- skills */
+
+// What the demo offers for autocomplete: invented names, so the demo never shows the user's real skills.
+const DEMO_SKILLS = new Map(
+  [
+    { name: "revisar-pr", alias: "", desc: "Revisa una PR y resume los hallazgos por severidad", userOnly: false },
+    { name: "generar-tests", alias: "", desc: "Escribe tests para el módulo indicado", userOnly: false },
+    { name: "planos:diagrama", alias: "", desc: "Dibuja el diagrama de un flujo", userOnly: false },
+    { name: "publicar", alias: "", desc: "Commit, push y PR. Never call it yourself: only a line that the user types starts it.", userOnly: true },
+  ].map((s) => [s.name, s]),
+);
+
+const MAX_SKILLS = 1000;
+// Skills the model sees but whose description reserves them for a line the user types in the terminal.
+const USER_ONLY_RE = /never call it yourself|only a line that the user types|solo (?:la|lo) (?:arranca|inicia) (?:una línea|el usuario)/i;
+/**
+ * Parses a `skill_listing` attachment from a session log into [{name, alias, desc, userOnly}].
+ * `names` is authoritative; `content` ("- name (alias): description" per line) only adds the alias and description.
+ */
+function parseSkillListing(att) {
+  const names = Array.isArray(att.names) ? att.names.filter((n) => typeof n === "string" && n && n.length <= 120).slice(0, MAX_SKILLS) : [];
+  const known = new Set(names);
+  const info = new Map();
+  for (const line of String(att.content || "").split("\n")) {
+    if (!line.startsWith("- ")) continue;
+    const body = line.slice(2);
+    let cut = -1;
+    let name = "";
+    let alias = "";
+    // Plugin skills contain ":" ("plugin:skill"), so try every ": " until the prefix is a known name.
+    for (let i = body.indexOf(": "); i >= 0; i = body.indexOf(": ", i + 1)) {
+      const head = body.slice(0, i);
+      const m = /^(.*) \(([^()]+)\)$/.exec(head);
+      if (known.has(head)) [name, cut] = [head, i];
+      else if (m && known.has(m[1])) [name, alias, cut] = [m[1], m[2], i];
+      if (name) break;
+    }
+    if (!name && known.has(body.trim())) name = body.trim();
+    if (!name) continue;
+    const desc = cut >= 0 ? body.slice(cut + 2) : "";
+    info.set(name, { alias: clip(alias, 40), desc: clip(oneLine(desc), 160), userOnly: USER_ONLY_RE.test(desc) });
+  }
+  return names.map((name) => ({ name, alias: "", desc: "", userOnly: false, ...info.get(name) }));
+}
+
+const SKILL_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.-]*(?::[A-Za-z0-9_][A-Za-z0-9_.-]*)?$/;
+/** Reads `description:` from a SKILL.md or command file's frontmatter (first 8 KB only). */
+function frontmatterDescription(file) {
+  let text;
+  try {
+    const fd = fs.openSync(file, "r");
+    try {
+      const buf = Buffer.alloc(8192);
+      text = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch (err) {
+    if (err.code !== "ENOENT" && err.code !== "ENOTDIR") console.warn(`[pixel-factory] no se pudo leer ${file}: ${err.code || err.message}`);
+    return null;
+  }
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+  if (!fm) return "";
+  const lines = fm[1].split(/\r?\n/);
+  const i = lines.findIndex((l) => /^description:/.test(l));
+  if (i < 0) return "";
+  let v = lines[i].slice("description:".length).trim();
+  if (/^[>|][+-]?$/.test(v)) {
+    const more = [];
+    for (let k = i + 1; k < lines.length && /^\s+\S/.test(lines[k]); k++) more.push(lines[k].trim());
+    v = more.join(" ");
+  }
+  return v.replace(/^(["'])([\s\S]*)\1$/, "$2");
+}
+function installedPluginPaths() {
+  const parsed = safeJsonParse(readTextSafe(path.join(os.homedir(), ".claude", "plugins", "installed_plugins.json")) || "{}");
+  const out = new Map();
+  const plugins = parsed.ok && parsed.value && parsed.value.plugins && typeof parsed.value.plugins === "object" ? parsed.value.plugins : {};
+  for (const [key, entries] of Object.entries(plugins)) {
+    const name = key.split("@")[0];
+    for (const e of Array.isArray(entries) ? entries : []) if (e && typeof e.installPath === "string") out.set(name, [...(out.get(name) || []), e.installPath]);
+  }
+  return out;
+}
+/** Where a listed skill or command lives on disk, in the order Claude Code gives them precedence. */
+function skillFileCandidates(name, cwd, plugins) {
+  if (!SKILL_NAME_RE.test(name) || name.includes("..")) return [];
+  const [a, b] = name.split(":");
+  if (b) return (plugins.get(a) || []).flatMap((root) => [path.join(root, "skills", b, "SKILL.md"), path.join(root, "commands", `${b}.md`)]);
+  const roots = [cwd && path.join(cwd, ".claude"), path.join(os.homedir(), ".claude")].filter(Boolean);
+  return roots.flatMap((root) => [path.join(root, "skills", a, "SKILL.md"), path.join(root, "commands", `${a}.md`)]);
+}
+function readTextSafe(p) {
+  try {
+    return fs.readFileSync(p, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") console.warn(`[pixel-factory] no se pudo leer ${p}: ${err.code || err.message}`);
+    return "";
+  }
+}
+
 // Bash commands whose success ships work out of the factory. Only the label leaves the bridge, never the command.
 const SHIP_COMMANDS = [
   { re: /(?:^|[\s;&|(])gh\s+pr\s+create\b/, label: "PR" },
@@ -479,6 +581,7 @@ function createFactory(o, token) {
     if (!F.agents.has(id)) return;
     F.agents.delete(id);
     F.meta.delete(id);
+    F.skills.delete(id);
     F.broadcast({ agentId: id, removed: true });
   };
   F.snapshot = () => ({ agents: [...F.agents.values()].map((a) => ({ ...a })), log: F.ring.slice(-30) });
@@ -492,6 +595,50 @@ function createFactory(o, token) {
     const body = JSON.stringify({ requestId: p.requestId, decision, inputHash: p.inputHash, interrupt, extra, ts, mac });
     fs.writeFileSync(path.join(DECISIONS_DIR, `${p.requestId}.json`), body, { flag: "wx", mode: 0o600 });
     F.pending.delete(p.requestId);
+  };
+  /** agentId -> Map(name -> skill). Fed by the session logs; served only to the authenticated page. */
+  F.skills = new Map();
+  F.applySkillListing = (agentId, att) => {
+    const list = parseSkillListing(att);
+    const prev = F.skills.get(agentId) || new Map();
+    const cur = att.isInitial === false ? prev : new Map();
+    for (const sk of list) {
+      if (cur.size >= MAX_SKILLS && !cur.has(sk.name)) continue;
+      // Claude Code trims descriptions when the listing runs over its budget: keep the last one seen.
+      const old = prev.get(sk.name);
+      cur.set(sk.name, old && !sk.desc ? { ...sk, desc: old.desc, userOnly: old.userOnly || sk.userOnly } : sk);
+    }
+    F.skills.set(agentId, cur);
+  };
+  const descCache = new Map();
+  /** Fills the descriptions the listing trimmed from the files on disk; cached per session folder and name. */
+  F.withDescriptions = (map, cwd) => {
+    let plugins = null;
+    return [...map.values()].map((sk) => {
+      if (sk.desc) return sk;
+      const key = `${cwd || ""}|${sk.name}`;
+      if (!descCache.has(key)) {
+        plugins = plugins || installedPluginPaths();
+        let desc = "";
+        for (const file of skillFileCandidates(sk.name, cwd, plugins)) {
+          const d = frontmatterDescription(file);
+          if (d != null) {
+            desc = d;
+            break;
+          }
+        }
+        if (descCache.size > 5000) descCache.clear();
+        descCache.set(key, { desc: clip(oneLine(desc), 160), userOnly: USER_ONLY_RE.test(desc) });
+      }
+      const c = descCache.get(key);
+      return { ...sk, desc: c.desc, userOnly: sk.userOnly || c.userOnly };
+    });
+  };
+  F.skillsFor = (agentId) => {
+    const own = F.skills.get(agentId);
+    if (own) return own;
+    const m = F.meta.get(agentId);
+    return (m && m.parentId && F.skills.get(m.parentId)) || null;
   };
   F.appendInbox = (sessionId, entry) => {
     const mac = hmac(token, [entry.id, sessionId, entry.kind, entry.target, entry.text]);
@@ -580,6 +727,8 @@ function createTailer(o, F) {
     if (!obj || typeof obj !== "object") return;
     if (typeof obj.cwd === "string" && obj.cwd && f.cwd !== obj.cwd) {
       f.cwd = obj.cwd;
+      const meta = F.meta.get(f.agentId);
+      if (meta) meta.cwd = obj.cwd;
       if (f.kind === "main") {
         const dir = path.basename(obj.cwd);
         const fields = { role: `Sesión principal · ${clip(dir, 30)}` };
@@ -596,6 +745,10 @@ function createTailer(o, F) {
         f.title = title;
         F.upsert(f.agentId, { name: title }, { silent });
       }
+      return;
+    }
+    if (obj.type === "attachment" && obj.attachment && obj.attachment.type === "skill_listing") {
+      F.applySkillListing(f.agentId, obj.attachment);
       return;
     }
     if (obj.isMeta) return;
@@ -722,6 +875,9 @@ function createTailer(o, F) {
       await checkMeta(f, true);
     }
     const start = Math.max(0, st.size - TAIL_BYTES);
+    // The full skill listing is written near the start of a session (and after /clear or a resume), usually far
+    // before the tail: recover it from the prefix first so the tail's later deltas apply on top.
+    if (start > 0) await scanSkillListings(f, start);
     await readRange(f, start, st.size, true, start > 0);
     const m = F.meta.get(f.agentId);
     if (m) m.lastActivity = st.mtimeMs;
@@ -736,6 +892,23 @@ function createTailer(o, F) {
       F.upsert(f.parentId, { state: "handoff", toAgentId: f.agentId, currentTask: `Delegando lote: ${clip(sub.name, 40)}`, packageLabel: clip(sub.name, 24) });
     } else {
       F.emitFull(f.agentId);
+    }
+  }
+  async function scanSkillListings(f, end) {
+    const stream = fs.createReadStream(f.path, { start: 0, end: end - 1, encoding: "utf8" });
+    const rl = readline.createInterface({ input: stream, crlfDelay: Infinity });
+    try {
+      for await (const line of rl) {
+        if (line.length > MAX_LINE || !line.includes('"skill_listing"')) continue;
+        const parsed = safeJsonParse(line);
+        const att = parsed.ok && parsed.value && parsed.value.attachment;
+        if (att && att.type === "skill_listing") F.applySkillListing(f.agentId, att);
+      }
+    } catch (err) {
+      console.warn(`[pixel-factory] no se pudo leer la lista de skills de ${f.sessionId}: ${err.code || err.message}`);
+    } finally {
+      rl.close();
+      stream.destroy();
     }
   }
   function untrackSession(sessionId) {
@@ -1216,6 +1389,14 @@ function startServer(o, F, tailer, token) {
         F.clients.delete(res);
       });
       return undefined;
+    }
+    if (route === "GET /skills") {
+      const agentId = clip(url.searchParams.get("agentId"), 80);
+      if (!F.agents.has(agentId)) return json(res, 404, { error: "Operador desconocido" });
+      const map = o.demo ? DEMO_SKILLS : F.skillsFor(agentId);
+      const m = F.meta.get(agentId);
+      const skills = !map ? [] : o.demo ? [...map.values()] : F.withDescriptions(map, m && m.cwd);
+      return json(res, 200, { known: !!map, skills }, { "Cache-Control": "no-store" });
     }
     if (req.method === "POST" && !sameOrigin(req)) return json(res, 403, { error: "Origen no permitido" });
     if (route === "POST /command") return json(res, 200, handleCommand(await readJson(req)));

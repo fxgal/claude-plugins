@@ -2016,6 +2016,57 @@ async function postCommand(token, body) {
   return data;
 }
 
+/* ------------------------------------------------------ skill autocomplete */
+
+// Commands the Claude Code CLI handles itself: typed in the terminal they work, sent as an order they are just text.
+const CLI_COMMANDS = new Set([
+  "add-dir", "agents", "bug", "clear", "compact", "config", "context", "cost", "doctor", "exit", "export", "help", "hooks",
+  "ide", "login", "logout", "mcp", "memory", "model", "permissions", "plugin", "plugins", "quit", "reload-plugins", "rename",
+  "resume", "rewind", "status", "statusline", "terminal-setup", "usage", "vim",
+]);
+const SKILLS_TTL_MS = 60000;
+const SKILL_SUGGESTIONS = 6;
+
+async function getSkills(token, agentId, signal) {
+  const res = await fetch("/skills?agentId=" + encodeURIComponent(agentId), {
+    headers: { "X-Factory-Token": token }, cache: "no-store", signal,
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (err) {
+    console.warn("pixel-factory: skills response was not JSON", err);
+  }
+  if (!res.ok) throw new Error((data && data.error) || "HTTP " + res.status);
+  const list = data && Array.isArray(data.skills) ? data.skills : [];
+  return {
+    known: !!(data && data.known),
+    skills: list
+      .filter((x) => x && typeof x.name === "string" && x.name)
+      .slice(0, 1000)
+      .map((x) => ({ name: clip(x.name, 120), alias: clip(x.alias, 40), desc: clip(x.desc, 160), userOnly: x.userOnly === true })),
+  };
+}
+
+/** Prefix matches first (full name or alias), then the part after "plugin:", then anywhere; manual-only last. */
+function matchSkills(skills, query, limit) {
+  const q = query.toLowerCase();
+  const scored = [];
+  for (const sk of skills) {
+    const n = sk.name.toLowerCase();
+    const short = n.includes(":") ? n.slice(n.indexOf(":") + 1) : n;
+    const al = sk.alias.toLowerCase();
+    let score = -1;
+    if (!q) score = 3;
+    else if (n.startsWith(q) || (al && al.startsWith(q))) score = 0;
+    else if (short.startsWith(q)) score = 1;
+    else if (n.includes(q) || (al && al.includes(q))) score = 2;
+    if (score >= 0) scored.push([score, sk]);
+  }
+  scored.sort((a, b) => a[0] - b[0] || Number(a[1].userOnly) - Number(b[1].userOnly) || a[1].name.localeCompare(b[1].name));
+  return { total: scored.length, items: scored.slice(0, limit).map((x) => x[1]) };
+}
+
 async function copyText(text) {
   try {
     if (navigator.clipboard && window.isSecureContext) {
@@ -2164,6 +2215,10 @@ export default function PixelFactory() {
   const [mode, setMode] = useState("replay");
   const [replay, setReplay] = useState({ idx: 0, total: 0, t: 0, playing: false, speed: 1, demo: false });
   const [orderText, setOrderText] = useState("");
+  const [skillInfo, setSkillInfo] = useState({ agentId: "", known: false, skills: [], loading: false, error: "" });
+  const [acIdx, setAcIdx] = useState(0);
+  const [acClosed, setAcClosed] = useState(false);
+  const skillCacheRef = useRef(new Map());
   const [qDraft, setQDraft] = useState({ rid: "", picks: {}, other: {} });
   const [renaming, setRenaming] = useState(null);
   const [toast, setToast] = useState(null);
@@ -2344,6 +2399,50 @@ export default function PixelFactory() {
   const world = engine.E.world;
   const agent = selected ? world.agents.get(selected) : null;
 
+  // Skill autocomplete: the list comes from the session's own log through the bridge, fetched when "/" is typed.
+  const wantsSkills = canCommand && !!selected && orderText.startsWith("/");
+  useEffect(() => {
+    if (!wantsSkills) return undefined;
+    const cached = skillCacheRef.current.get(selected);
+    if (cached && Date.now() - cached.at < SKILLS_TTL_MS) {
+      setSkillInfo({ agentId: selected, known: cached.known, skills: cached.skills, loading: false, error: "" });
+      return undefined;
+    }
+    const ac = new AbortController();
+    setSkillInfo((cur) => ({ ...cur, agentId: selected, loading: true, error: "" }));
+    getSkills(tokenRef.current, selected, ac.signal)
+      .then((r) => {
+        skillCacheRef.current.set(selected, { at: Date.now(), known: r.known, skills: r.skills });
+        setSkillInfo({ agentId: selected, known: r.known, skills: r.skills, loading: false, error: "" });
+      })
+      .catch((err) => {
+        if (ac.signal.aborted) return;
+        console.error("pixel-factory: skills fetch failed", err);
+        setSkillInfo({ agentId: selected, known: false, skills: [], loading: false, error: err && err.message ? err.message : "desconocido" });
+      });
+    return () => ac.abort();
+  }, [wantsSkills, selected]);
+  const skillsReady = skillInfo.agentId === selected && !skillInfo.loading && !skillInfo.error;
+  const slash = canCommand && !acClosed ? /^\/(\S*)$/.exec(orderText) : null;
+  const suggestions = slash && skillsReady ? matchSkills(skillInfo.skills, slash[1], SKILL_SUGGESTIONS) : null;
+  const typedCmd = canCommand ? /^\/(\S+)/.exec(orderText.trim()) : null;
+  const typedSkill = typedCmd && skillsReady ? skillInfo.skills.find((x) => x.name === typedCmd[1] || x.alias === typedCmd[1]) : null;
+  const orderBlock = !typedCmd || !skillsReady
+    ? ""
+    : typedSkill && typedSkill.userOnly
+      ? "/" + typedCmd[1] + " solo se arranca escribiéndola en la terminal de la sesión."
+      : !typedSkill && CLI_COMMANDS.has(typedCmd[1].toLowerCase())
+        ? "/" + typedCmd[1] + " es un comando de la CLI: escríbelo en la terminal de la sesión."
+        : "";
+  const pickSkill = useCallback((sk) => {
+    if (sk.userOnly) {
+      setToast({ ok: false, text: "/" + sk.name + " solo se arranca escribiéndola en la terminal" });
+      return;
+    }
+    setOrderText("/" + sk.name + " ");
+    setAcIdx(0);
+  }, []);
+
   const select = useCallback(
     (id) => {
       engine.select(id);
@@ -2399,6 +2498,10 @@ export default function PixelFactory() {
           setToast({ ok: false, text: "Escribe una orden antes de enviarla" });
           return;
         }
+        if (orderBlock) {
+          setToast({ ok: false, text: orderBlock });
+          return;
+        }
         body.text = orderText.trim().slice(0, 2000);
       }
       if (kind === "approve" || kind === "deny") {
@@ -2430,8 +2533,57 @@ export default function PixelFactory() {
         setBusy(false);
       }
     },
-    [agent, canCommand, orderText, engine],
+    [agent, canCommand, orderText, orderBlock, engine],
   );
+
+  function skillMenu() {
+    const note = (text, color) => h("div", { style: { padding: "5px 7px", color: color || "#94a3b8", fontSize: 10 } }, text);
+    let body;
+    if (skillInfo.error && skillInfo.agentId === selected) body = note("No se pudo cargar la lista de skills: " + skillInfo.error, "#f87171");
+    else if (!skillsReady) body = note("Cargando skills de la sesión…");
+    else if (!skillInfo.known) body = note("Esta sesión aún no ha publicado su lista de skills: aparece tras su primer mensaje.");
+    else if (!suggestions.items.length) body = note("Ninguna skill de esta sesión coincide con «/" + slash[1] + "».");
+    else {
+      const cur = Math.min(acIdx, suggestions.items.length - 1);
+      body = [
+        ...suggestions.items.map((sk, i) =>
+          h(
+            "div",
+            {
+              key: sk.name, role: "option", "aria-selected": i === cur,
+              onMouseDown: (e) => {
+                e.preventDefault();
+                pickSkill(sk);
+              },
+              onMouseEnter: () => setAcIdx(i),
+              style: {
+                padding: "4px 7px", cursor: sk.userOnly ? "not-allowed" : "pointer", opacity: sk.userOnly ? 0.55 : 1,
+                background: i === cur ? "#1e293b" : "transparent", borderLeft: "3px solid " + (i === cur ? "#fbbf24" : "transparent"),
+              },
+            },
+            h(
+              "div",
+              { style: { display: "flex", gap: 6, alignItems: "baseline", minWidth: 0 } },
+              h("span", { style: { color: "#fbbf24", fontFamily: MONO, fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, "/" + sk.name),
+              sk.alias ? h("span", { style: { color: "#94a3b8", fontSize: 10, flexShrink: 0 } }, "/" + sk.alias) : null,
+              sk.userOnly
+                ? h("span", { style: { marginLeft: "auto", flexShrink: 0, color: "#f87171", fontSize: 9, border: "1px solid #f87171", padding: "0 3px" } }, "SOLO TERMINAL")
+                : null,
+            ),
+            sk.desc ? h("div", { style: { color: "#94a3b8", fontSize: 10, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" } }, sk.desc) : null,
+          ),
+        ),
+        suggestions.total > suggestions.items.length
+          ? note("+" + (suggestions.total - suggestions.items.length) + " más: sigue escribiendo para filtrar · ↑↓ elegir · Tab/Enter completar · Esc cerrar", "#64748b")
+          : note("↑↓ elegir · Tab/Enter completar · Esc cerrar", "#64748b"),
+      ];
+    }
+    return h(
+      "div",
+      { role: "listbox", style: { background: "#0b0d10", border: "3px solid #0b0d10", boxShadow: "inset 0 0 0 1px #4a5d7e" } },
+      body,
+    );
+  }
 
   const modeBadge = {
     replay: [replay.demo ? "REPLAY · DEMO" : "REPLAY", "#60a5fa"],
@@ -2788,11 +2940,37 @@ export default function PixelFactory() {
         h("input", {
           value: orderText,
           maxLength: 2000,
-          onChange: (e) => setOrderText(e.target.value),
+          onChange: (e) => {
+            setOrderText(e.target.value);
+            setAcIdx(0);
+            setAcClosed(false);
+          },
           onKeyDown: (e) => {
+            const items = suggestions ? suggestions.items : [];
+            if (items.length) {
+              const cur = Math.min(acIdx, items.length - 1);
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                setAcIdx((cur + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length);
+                return;
+              }
+              if (e.key === "Tab" || e.key === "Enter") {
+                e.preventDefault();
+                pickSkill(items[cur]);
+                return;
+              }
+            }
+            if (e.key === "Escape" && slash) {
+              e.preventDefault();
+              setAcClosed(true);
+              return;
+            }
             if (e.key === "Enter") act("command");
           },
-          placeholder: canCommand ? "Orden para " + agent.name + "…" : "Instrucción a copiar…",
+          role: "combobox",
+          "aria-expanded": !!(suggestions && suggestions.items.length),
+          "aria-autocomplete": "list",
+          placeholder: canCommand ? "Orden para " + agent.name + "… («/» para skills)" : "Instrucción a copiar…",
           style: {
             flex: 1, minWidth: 0, background: "#0b0d10", color: "#e5e7eb", border: "3px solid #0b0d10",
             boxShadow: "inset 0 0 0 1px #4a5d7e", fontFamily: MONO, fontSize: 12, padding: "6px 8px",
@@ -2800,6 +2978,8 @@ export default function PixelFactory() {
         }),
         h("button", { style: btnStyle("#60a5fa", busy, true), disabled: busy, onClick: () => act("command") }, canCommand ? "ENVIAR" : "COPIAR"),
       ),
+      slash ? skillMenu() : null,
+      orderBlock ? h("div", { style: { color: "#f87171", fontSize: 10, lineHeight: 1.45 } }, "⚠ " + orderBlock) : null,
       manualCopy
         ? h("textarea", {
             readOnly: true, value: manualCopy, onFocus: (e) => e.target.select(),

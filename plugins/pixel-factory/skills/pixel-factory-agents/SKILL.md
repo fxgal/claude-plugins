@@ -77,6 +77,12 @@ Para parar: `Ctrl+C` (borra `~/.claude/pixel-factory/bridge.json` y las colas).
 - **ENVIAR / Enter**: la orden llega a la sesión como contexto adicional tras su siguiente herramienta, o al terminar el
   turno (el hook `Stop` la bloquea una vez para que la atienda). Si el subagente ya terminó, va a la sesión principal.
   Máximo 5 órdenes por minuto y sesión.
+- **Skills con «/»**: al escribir `/` en el campo de órdenes sale la lista de skills (y comandos de plugins) de esa
+  sesión, con su descripción: ↑↓ para elegir, Tab/Enter para completar, Esc para cerrar. La lista sale del propio log
+  de la sesión (el adjunto `skill_listing` que escribe Claude Code), así que cada estación ofrece solo lo que esa sesión
+  puede usar; si la descripción viene recortada, se lee del `SKILL.md` o del comando en disco. Las skills reservadas a
+  una línea escrita por el usuario (`ship`, `steward`…) salen marcadas «SOLO TERMINAL» y no se envían, igual que los
+  comandos internos de la CLI (`/clear`, `/compact`, `/model`…), que solo funcionan escritos en la terminal.
 - **APROBAR LOTE / DENEGAR**: cuando una sesión pide permiso, el hook `PermissionRequest` lo muestra en la planta con la
   entrada completa y espera hasta 20 s (`PIXEL_FACTORY_APPROVAL_WAIT_MS`). Si no decides, aparece el diálogo normal de
   la terminal. No se aprueba si la entrada estaba truncada o cambió (la decisión va ligada al hash de la entrada).
@@ -110,6 +116,8 @@ curl -N -H "X-Factory-Token: $TOKEN" http://localhost:4321/events
 # Orden a un operador (agentId tal como aparece en el snapshot: main-xxxxxxxx o sub-<id>)
 curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
   -d '{"agentId":"main-1a2b3c4d","kind":"command","text":"Cuando acabes, ejecuta los tests"}' http://localhost:4321/command
+# Skills que puede usar un operador (las de su sesión; un subagente hereda las de la principal)
+curl -H "X-Factory-Token: $TOKEN" 'http://localhost:4321/skills?agentId=main-1a2b3c4d'
 # Detener la línea
 curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
   -d '{"agentId":"main-1a2b3c4d","kind":"stop"}' http://localhost:4321/command

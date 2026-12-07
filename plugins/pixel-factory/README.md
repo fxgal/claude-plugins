@@ -17,7 +17,7 @@ Requiere Node 18 o superior. No tiene dependencias: React va incluido en el plug
 
 - **En vivo (Claude Code):** pide a Claude «abre la fábrica pixel» o invoca `/pixel-factory:pixel-factory-agents`.
   Lanza el bridge local en segundo plano y te pasa una URL `http://localhost:4321/#t=…`. Desde el panel puedes:
-  - enviar una orden a cualquier sesión o subagente;
+  - enviar una orden a cualquier sesión o subagente, con autocompletado de sus skills al escribir `/`;
   - aprobar o denegar permisos (APROBAR LOTE / DENEGAR);
   - responder preguntas de selección (`AskUserQuestion`);
   - detener la línea.
