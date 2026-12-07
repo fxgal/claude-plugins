@@ -8,7 +8,7 @@
     {
       "name": "pixel-factory",
       "source": "./plugins/pixel-factory",
-      "description": "Agents as a pixel-art factory: replay artifact plus a live local bridge with orders, approvals and questions"
+      "description": "A work queue for your Claude Code sessions with a pixel-art factory skin: what needs you, PR and CI status, day metrics, shortcuts and desktop notices"
     }
   ]
 }

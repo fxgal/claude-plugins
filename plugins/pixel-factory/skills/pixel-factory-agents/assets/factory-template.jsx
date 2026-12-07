@@ -14,22 +14,32 @@ const MONO = "'JetBrains Mono','SFMono-Regular',Menlo,Consolas,monospace";
 const BRIDGE_PROBE_URL = "http://localhost:4321/health";
 const TOKEN_KEY = "pixel-factory-token";
 
+// A station's zone is what it is doing; it only picks the machine it draws and its accent colour.
 const ZONES = [
-  { id: "planning", label: "LABORATORIO & PLANOS", short: "LAB", color: "#4aa3df", dark: "#1d5d8a", tint: "rgba(74,163,223,0.08)" },
-  { id: "assembly", label: "LÍNEA DE ENSAMBLAJE", short: "ENS", color: "#f29a2e", dark: "#99570f", tint: "rgba(242,154,46,0.07)" },
-  { id: "qa", label: "CONTROL DE CALIDAD QA", short: "QA", color: "#5cc46a", dark: "#2a7535", tint: "rgba(92,196,106,0.08)" },
+  { id: "planning", label: "LEYENDO", activity: "Leyendo y planificando", color: "#4aa3df", dark: "#1d5d8a", tint: "rgba(74,163,223,0.08)" },
+  { id: "assembly", label: "EDITANDO", activity: "Editando código", color: "#f29a2e", dark: "#99570f", tint: "rgba(242,154,46,0.07)" },
+  { id: "qa", label: "VERIFICANDO", activity: "Tests, lint y reviews", color: "#5cc46a", dark: "#2a7535", tint: "rgba(92,196,106,0.08)" },
 ];
 const ZONE_BY_ID = {};
 for (const z of ZONES) ZONE_BY_ID[z.id] = z;
+// Stations are laid out by whether they need the user: that is what a busy developer has to see first.
+const LANES = [
+  { id: "attention", label: "TE TOCA", color: "#facc15", dark: "#a16207", tint: "rgba(250,204,21,0.09)" },
+  { id: "working", label: "EN PRODUCCIÓN", color: "#38bdf8", dark: "#0369a1", tint: "rgba(56,189,248,0.07)" },
+  { id: "paused", label: "EN PAUSA", color: "#94a3b8", dark: "#475569", tint: "rgba(148,163,184,0.05)" },
+];
+const LANE_BY_ID = {};
+for (const z of LANES) LANE_BY_ID[z.id] = z;
+const WAIT_KIND = { permission: "permiso", question: "pregunta", reply: "respuesta lista" };
 
 const STATE_INFO = {
-  idle: { label: "EN ESPERA", color: "#9ca3af" },
-  thinking: { label: "ANALIZANDO", color: "#60a5fa" },
-  working: { label: "OPERANDO", color: "#f59e0b" },
-  handoff: { label: "ENTREGANDO", color: "#a78bfa" },
-  approval_needed: { label: "ALERTA", color: "#ef4444" },
-  completed: { label: "LOTE APROBADO", color: "#22c55e" },
-  awaiting: { label: "TU TURNO", color: "#facc15" },
+  idle: { label: "EN PAUSA", color: "#9ca3af" },
+  thinking: { label: "PENSANDO", color: "#60a5fa" },
+  working: { label: "TRABAJANDO", color: "#f59e0b" },
+  handoff: { label: "DELEGANDO", color: "#a78bfa" },
+  approval_needed: { label: "TE NECESITA", color: "#ef4444" },
+  completed: { label: "TERMINADO", color: "#22c55e" },
+  awaiting: { label: "RESPUESTA LISTA", color: "#facc15" },
 };
 const ACTIVE_STATES = new Set(["thinking", "working", "handoff", "approval_needed"]);
 const STATE_ALIASES = {
@@ -43,9 +53,9 @@ const STATE_ALIASES = {
   awaiting: "awaiting", awaiting_input: "awaiting", waiting_for_user: "awaiting", your_turn: "awaiting", input_needed: "awaiting",
 };
 const TASK_STATUS = {
-  done: { label: "ENSAMBLADO", color: "#22c55e", mark: "■" },
-  doing: { label: "EN PROCESO", color: "#f59e0b", mark: "▶" },
-  todo: { label: "EN COLA", color: "#9ca3af", mark: "□" },
+  done: { label: "HECHA", color: "#22c55e", mark: "■" },
+  doing: { label: "EN CURSO", color: "#f59e0b", mark: "▶" },
+  todo: { label: "PENDIENTE", color: "#9ca3af", mark: "□" },
 };
 const AVATAR_LABEL = { robot: "Robot industrial", scientist: "Científico de planos", worker: "Operario con casco" };
 const CODE_TOKENS = ["</>", "{ }", "api/", "=>", "fn()", "UI", "<code>", "0x1F", "ok()", "[ ]"];
@@ -396,7 +406,8 @@ function newAgent(id, order) {
   return {
     id, order, name: id, role: "", zone: "assembly", zoneRaw: "", explicitZone: false, avatar: null,
     state: "idle", currentTask: "", tool: "", toolDetail: "", message: "", xp: 0, tasks: null, history: [],
-    ticket: "", ticketUrl: "", prs: [], approval: null, stateSince: -99, lastEventAt: 0, completedAt: -99, receivedAt: -99, xpGain: 0,
+    ticket: "", ticketUrl: "", prs: [], approval: null, stateSince: -99, lastEventAt: 0, completedAt: -99, receivedAt: -99,
+    waitingSince: 0, waitKind: "", toolSince: 0,
     events: 0, variant: hashStr(id), vx: null,
   };
 }
@@ -423,12 +434,87 @@ function prepareReplay(raw) {
   return withT.map((x) => Object.assign({}, x.e, { __t: x.t - t0 }));
 }
 
+/** Which lane a station sits in: it needs the user, it is working on its own, or it is paused. */
+function laneOf(a) {
+  if (a.state === "approval_needed" || a.state === "awaiting") return "attention";
+  if (a.state === "thinking" || a.state === "working" || a.state === "handoff") return "working";
+  if (a.state === "idle" && a.background && a.background.length) return "working";
+  return "paused";
+}
+/** Permissions and questions block a session mid-turn; a finished reply can wait a little longer. */
+function waitRank(a) {
+  return a.state === "approval_needed" || a.waitKind === "permission" || a.waitKind === "question" ? 0 : 1;
+}
+/**
+ * The order everything shows sessions in (plant, table, list, keyboard): TE TOCA first, the most urgent and then the
+ * longest waiting on top; the other lanes keep their arrival order.
+ */
+function queueOrder(agents) {
+  const li = (a) => LANES.findIndex((z) => z.id === laneOf(a));
+  return agents.slice().sort((a, b) => {
+    const d = li(a) - li(b);
+    if (d) return d;
+    if (laneOf(a) === "attention") {
+      const r = waitRank(a) - waitRank(b);
+      if (r) return r;
+      const wa = a.waitingSince || Infinity;
+      const wb = b.waitingSince || Infinity;
+      if (wa !== wb) return wa - wb;
+    }
+    return a.order - b.order;
+  });
+}
+/** "45 s", "12 min", "2 h 05". */
+function humanDur(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return s + " s";
+  const m = Math.floor(s / 60);
+  if (m < 60) return m + " min";
+  return Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0");
+}
+/** "3:40" for a running tool. */
+function clockDur(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+}
+/** "pregunta · 12 min" for a station in TE TOCA; "" when it does not wait or the wait has no start. */
+function waitLine(a, nowMs) {
+  if (laneOf(a) !== "attention") return "";
+  const kind = a.state === "approval_needed" && !a.waitKind ? "permission" : a.waitKind || "reply";
+  const label = WAIT_KIND[kind] || "respuesta lista";
+  return a.waitingSince ? label + " · " + humanDur(nowMs - a.waitingSince) : label;
+}
+const PR_STATE = { open: "", draft: "borrador", merged: "mergeada", closed: "cerrada" };
+const PR_CI = { pass: "CI ✓", fail: "CI ✗", pending: "CI …", none: "" };
+const PR_REVIEW = { approved: "aprobada", changes: "cambios pedidos", required: "review pendiente", "": "" };
+/** "PR #123 · CI ✓ · aprobada" and the colour that tells what needs doing. */
+function prSummary(p) {
+  const parts = ["PR #" + p.number];
+  if (PR_STATE[p.state]) parts.push(PR_STATE[p.state]);
+  if (p.state !== "merged" && p.state !== "closed") {
+    if (PR_CI[p.ci]) parts.push(PR_CI[p.ci]);
+    if (PR_REVIEW[p.review]) parts.push(PR_REVIEW[p.review]);
+  }
+  const color =
+    p.state === "merged" ? "#a78bfa"
+      : p.state === "closed" ? "#94a3b8"
+        : p.ci === "fail" ? "#f87171"
+          : p.review === "changes" ? "#fb923c"
+            : p.ci === "pending" ? "#facc15"
+              : "#4ade80";
+  return { text: parts.join(" · "), color };
+}
+
 /** Second line of a station plate: the concrete action (tool and its target) beats the generic task phrase. */
-function plateLine(a) {
+function plateLine(a, nowMs) {
+  const now = nowMs || Date.now();
+  if (laneOf(a) === "attention" && a.state === "awaiting") return waitLine(a, now);
   const detail = String(a.toolDetail || "").trim();
   if ((a.state === "working" || a.state === "approval_needed") && detail) {
     const target = /^[~.\w-]*\/\S+$/.test(detail) ? detail.split("/").pop() : detail;
-    return a.tool ? a.tool + ": " + target : target;
+    const line = a.tool ? a.tool + ": " + target : target;
+    // A tool that has been running a while (tests, a build) shows its clock.
+    return a.state === "working" && a.toolSince && now - a.toolSince > 15000 ? line + " · " + clockDur(now - a.toolSince) : line;
   }
   const bg = a.background ? a.background.length : 0;
   if (bg && (a.state === "idle" || a.state === "completed" || a.state === "awaiting")) return (a.currentTask || "En espera") + " · " + bg + " en segundo plano";
@@ -498,7 +584,7 @@ function applyEvent(world, raw, now, animate) {
     if (!gone) return null;
     world.agents.delete(id);
     world.layoutDirty = true;
-    return pushLog(world, { at: now, id, name: gone.name, state: "idle", text: "Retirado de la planta", xp: 0 });
+    return pushLog(world, { at: now, id, name: gone.name, state: "idle", text: "Sesión cerrada", xp: 0 });
   }
   let a = world.agents.get(id);
   if (!a) {
@@ -506,7 +592,8 @@ function applyEvent(world, raw, now, animate) {
     world.agents.set(id, a);
     world.layoutDirty = true;
   }
-  const prevZone = a.zone;
+  const prevLane = laneOf(a);
+  const prevRank = prevLane + ":" + waitRank(a) + ":" + a.waitingSince;
   const prevState = a.state;
   const prevXp = a.xp;
   if (raw.name != null && clip(raw.name, 48)) a.name = clip(raw.name, 48);
@@ -516,8 +603,8 @@ function applyEvent(world, raw, now, animate) {
     a.zoneRaw = String(raw.zone).slice(0, 40);
     a.explicitZone = true;
   }
+  // The zone only picks the machine a station draws (drawMachine reads it every frame): no relayout needed.
   a.zone = normalizeZone(a.explicitZone ? a.zoneRaw : "", a.role || a.name);
-  if (a.zone !== prevZone) world.layoutDirty = true;
   if ("currentTask" in raw) a.currentTask = clip(raw.currentTask, 160);
   if ("tool" in raw) a.tool = clip(raw.tool, 60);
   if ("toolDetail" in raw) a.toolDetail = clip(raw.toolDetail, 400);
@@ -539,8 +626,16 @@ function applyEvent(world, raw, now, animate) {
     a.prs = raw.prs
       .slice(-5)
       .filter((p) => p && typeof p === "object" && Number.isInteger(p.number))
-      .map((p) => ({ number: p.number, url: /\/pull\/\d+$/.test(String(p.url || "")) ? safeHttpsUrl(p.url) : "", repo: clip(p.repo, 80) }));
+      .map((p) => ({
+        number: p.number, url: /\/pull\/\d+$/.test(String(p.url || "")) ? safeHttpsUrl(p.url) : "", repo: clip(p.repo, 80),
+        state: p.state in PR_STATE ? p.state : "", ci: p.ci in PR_CI ? p.ci : "", review: p.review in PR_REVIEW ? p.review : "",
+      }));
   }
+  // Epoch ms from the bridge; anything else (or a date in the future) is ignored.
+  const epoch = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 && v < Date.now() + 60000 ? v : 0);
+  if ("waitingSince" in raw) a.waitingSince = epoch(raw.waitingSince);
+  if ("toolSince" in raw) a.toolSince = epoch(raw.toolSince);
+  if ("waitKind" in raw) a.waitKind = raw.waitKind in WAIT_KIND ? raw.waitKind : "";
   if (Array.isArray(raw.tasks)) {
     a.tasks = raw.tasks
       .slice(0, 30)
@@ -563,6 +658,9 @@ function applyEvent(world, raw, now, animate) {
   }
   if ("approval" in raw) a.approval = sanitizeApproval(raw.approval);
   if (a.state !== "approval_needed") a.approval = null;
+  const lane = laneOf(a);
+  if (lane !== prevLane || (lane === "attention" && lane + ":" + waitRank(a) + ":" + a.waitingSince !== prevRank)) world.layoutDirty = true;
+  if (animate && lane === "attention" && prevLane !== "attention") world.attention.push(id);
   a.lastEventAt = now;
   a.events += 1;
 
@@ -577,14 +675,14 @@ function applyEvent(world, raw, now, animate) {
       world.agents.set(to, b);
       world.layoutDirty = true;
     }
-    const label = clip(raw.packageLabel, 28) || fileLabel(a.toolDetail) || clip(a.currentTask, 22) || "lote";
+    const label = clip(raw.packageLabel, 28) || fileLabel(a.toolDetail) || clip(a.currentTask, 22) || "entrega";
     text = "Paquete «" + label + "» → " + b.name;
     if (animate) addPackage(world, { from: id, to, color: ZONE_BY_ID[a.zone].color, zone: a.zone, label, d: 0, born: now });
   } else if (raw.packageRoute === "in" || raw.packageRoute === "out") {
     // A package that enters from the left end of the belt (an order for this station) or leaves
     // through the right end (work shipped: a commit, a PR, a finished task). The state does not change.
     const inbound = raw.packageRoute === "in";
-    const label = clip(raw.packageLabel, 28) || (inbound ? "orden" : "lote");
+    const label = clip(raw.packageLabel, 28) || (inbound ? "orden" : "entrega");
     if (!raw.message) text = inbound ? "Orden «" + label + "» → " + a.name : "«" + label + "» → expedición";
     if (animate) {
       addPackage(world, {
@@ -620,10 +718,8 @@ function pushLog(world, entry) {
 /* ----------------------------------------------------------------- layout */
 
 function computeLayout(agents) {
-  const byZone = { planning: [], assembly: [], qa: [] };
-  Array.from(agents.values())
-    .sort((a, b) => a.order - b.order)
-    .forEach((a) => byZone[a.zone].push(a));
+  const byZone = { attention: [], working: [], paused: [] };
+  queueOrder(Array.from(agents.values())).forEach((a) => byZone[laneOf(a)].push(a));
   const row0Y = L.WALL + L.HEAD;
   const beltY = row0Y + L.SLOT_H + L.PLATE;
   const row1Y = beltY + L.BELT_H + L.PLATE;
@@ -631,7 +727,7 @@ function computeLayout(agents) {
   const zones = [];
   const stations = new Map();
   let x = L.GAP;
-  for (const z of ZONES) {
+  for (const z of LANES) {
     const list = byZone[z.id];
     const cols = Math.max(1, Math.ceil(list.length / 2));
     // An empty zone keeps its place on the belt but shrinks to a narrow strip with a vertical label.
@@ -779,7 +875,7 @@ function renderFloor(layout) {
   g.fillRect(0, L.WALL - 4, W, 4);
   g.fillStyle = "rgba(0,0,0,0.25)";
   g.fillRect(0, L.WALL, W, 4);
-  const asm = layout.zones.find((z) => z.id === "assembly");
+  const asm = layout.zones.find((z) => z.id === "working");
   const doorW = 70;
   const doorX = Math.round(asm.x + asm.w / 2 - doorW / 2);
   g.fillStyle = "#2b2f33";
@@ -1187,8 +1283,9 @@ function drawMachine(g, st, a, now, particles) {
   g.fillStyle = "rgba(0,0,0,0.22)";
   g.fillRect(m.x + 3, m.y + m.h - 1, m.w - 2, 4);
   let tool = null;
-  if (st.zone === "planning") tool = drawPlanning(g, m, a, now, working);
-  else if (st.zone === "assembly") tool = drawAssembly(g, m, a, now, working);
+  const skin = a ? a.zone : st.zone;
+  if (skin === "planning") tool = drawPlanning(g, m, a, now, working);
+  else if (skin === "assembly") tool = drawAssembly(g, m, a, now, working);
   else tool = drawQa(g, m, a, now, working);
   if (tool && working && Math.random() < 0.5) {
     const colors = ["#fff7ae", "#fde047", "#fb923c", "#ffffff"];
@@ -1411,7 +1508,7 @@ function drawPackage(g, p, now) {
 
 function createWorld() {
   return {
-    agents: new Map(), order: 0, packages: [], particles: [], pendingXp: [], log: [], seq: 0,
+    agents: new Map(), order: 0, packages: [], particles: [], pendingXp: [], attention: [], log: [], seq: 0,
     layout: null, floor: null, layoutDirty: true, beltOff: 0,
   };
 }
@@ -1586,11 +1683,7 @@ function createEngine(cb) {
     for (const x of w.pendingXp) {
       const st = lay && lay.stations.get(x.id);
       if (st) {
-        w.particles.push({
-          kind: "text", text: "+" + x.gain + " XP", x: st.feet.x, y: st.feet.y - 34, vx: 0, vy: -10, g: 0,
-          life: 1.8, max: 1.8, color: "#86efac",
-        });
-        w.particles.push({ kind: "pill", text: "✓ LOTE APROBADO", x: st.machine.x + st.machine.w / 2, y: st.machine.y - 4, life: 3.5, max: 3.5 });
+        w.particles.push({ kind: "pill", text: "✓ TERMINADO", x: st.machine.x + st.machine.w / 2, y: st.machine.y - 4, life: 3.5, max: 3.5 });
       }
     }
     w.pendingXp = [];
@@ -1667,7 +1760,8 @@ function createEngine(cb) {
         const m = st.machine;
         const q = toScreen(m.x + m.w + 2, m.y - 8);
         g.font = "800 " + f2 + "px " + MONO;
-        const t = a.approval && (a.approval.kind === "question" || a.approval.kind === "text_question") ? "Pregunta pendiente" : "Aprobación requerida";
+        const asks = a.approval && (a.approval.kind === "question" || a.approval.kind === "text_question");
+        const t = (asks ? "Pregunta" : "Permiso") + (a.waitingSince ? " · " + humanDur(Date.now() - a.waitingSince) : " pendiente");
         const tw = g.measureText(t).width;
         g.textAlign = "left";
         screenPlate(g, q.x, q.y - f2 / 2 - 3 * dpr, tw + 10 * dpr, f2 + 6 * dpr, "#7c2d12", "#1f1410");
@@ -1792,9 +1886,10 @@ function createEngine(cb) {
     const dt = E.lastTs ? Math.min(0.1, Math.max(0, now - E.lastTs)) : 1 / 60;
     E.lastTs = now;
     advanceReplay(now, dt);
+    if (!E.live && E.world.attention.length) E.world.attention = [];
     if (E.world.layoutDirty) relayout();
     simulate(now, dt);
-    render(now);
+    if (E.visible !== false) render(now);
   }
 
   const api = {
@@ -1886,7 +1981,17 @@ function createEngine(cb) {
     applyLive(ev) {
       if (!ev || typeof ev !== "object") return;
       applyEvent(E.world, ev, performance.now() / 1000, true);
+      const w = E.world;
+      if (w.attention.length) {
+        // Only live events raise a desktop notice: the snapshot on connect and replays stay silent.
+        if (E.live && cb.onAttention) for (const id of w.attention) if (w.agents.has(id)) cb.onAttention(w.agents.get(id));
+        w.attention = [];
+      }
       cb.onChange();
+    },
+    /** The table view hides the plant: stop painting it (the world keeps updating). */
+    setVisible(v) {
+      E.visible = v;
     },
     select(id) {
       E.selected = id;
@@ -1963,56 +2068,52 @@ function createEngine(cb) {
 
 function buildDemoEvents() {
   const A = {
-    planner: { name: "Arquitecto Alpha", zone: "planning", role: "Arquitecto de Planos", avatar: "scientist" },
-    scout: { name: "Sonda Beta", zone: "planning", role: "Explorador de código", avatar: "scientist" },
-    b1: { name: "Soporte Gamma", zone: "assembly", role: "Constructor backend", avatar: "robot" },
-    b2: { name: "Ensamblador Delta", zone: "assembly", role: "Constructor frontend", avatar: "robot" },
-    w3: { name: "Worker Épsilon", zone: "assembly", role: "Integradora de herramientas", avatar: "worker" },
-    rev: { name: "Revisor Zeta", zone: "qa", role: "Revisor de código", avatar: "worker" },
-    judge: { name: "Juez Eta", zone: "qa", role: "Juez de calidad", avatar: "robot" },
+    planner: { name: "DEMO-41 · Diseño de facturas", zone: "planning", role: "Sesión principal", avatar: "scientist", ticket: "DEMO-41" },
+    scout: { name: "Explorar el módulo", zone: "planning", role: "scout", avatar: "robot" },
+    b1: { name: "DEMO-42 · API de facturas", zone: "assembly", role: "Sesión principal", avatar: "scientist", ticket: "DEMO-42" },
+    b2: { name: "DEMO-43 · Formulario", zone: "assembly", role: "Sesión principal", avatar: "worker", ticket: "DEMO-43" },
+    w3: { name: "DEMO-44 · Migración", zone: "assembly", role: "Sesión principal", avatar: "worker", ticket: "DEMO-44" },
+    rev: { name: "Revisar DEMO-42", zone: "qa", role: "dev-review", avatar: "robot" },
+    judge: { name: "Criterios de aceptación", zone: "qa", role: "judge", avatar: "robot" },
   };
   const ids = { planner: "station-1", scout: "station-2", b1: "station-3", b2: "station-4", w3: "station-5", rev: "station-6", judge: "station-7" };
   const planTasks = (s1, s2, s3) => [
-    { label: "Leer encargo", status: s1 }, { label: "Diseñar módulo", status: s2 }, { label: "Repartir lotes", status: s3 },
+    { label: "Leer el ticket", status: s1 }, { label: "Diseñar el módulo", status: s2 }, { label: "Repartir el trabajo", status: s3 },
   ];
+  const now = Date.now();
+  const pr = (number, extra) => [Object.assign({ number, url: "https://github.com/example/factory/pull/" + number, repo: "example/factory" }, extra)];
   const rows = [
-    [0, "planner", "thinking", "Leyendo el encargo del cliente", null, null, null, 0, "", planTasks("doing", "todo", "todo")],
-    [1, "scout", "working", "Buscando piezas reutilizables", "grep", "pattern: useInvoices · src/", null, 5],
-    [2, "planner", "working", "Diseñando arquitectura del módulo", "write_file", "docs/blueprint.json (esquema de eventos)", null, 10, "", planTasks("done", "doing", "todo")],
-    [3, "scout", "working", "Inspeccionando planos existentes", "read_file", "src/api/invoices.ts", null, 12],
-    [5, "scout", "handoff", "Entregando mapa del código", null, null, "planner", 20, "Mapa del código listo", null, "mapa-codigo.md"],
-    [6, "scout", "completed", "Mapa entregado", null, null, null, 40, "Exploración terminada"],
-    [7, "planner", "handoff", "Repartiendo lotes", null, null, "b1", 30, "Plano base listo para ensamblaje", planTasks("done", "done", "doing"), "blueprint.json"],
-    [7.6, "planner", "handoff", "Repartiendo lotes", null, null, "b2", 32, "", null, "blueprint.json"],
-    [8, "b1", "working", "Soldando endpoints", "edit_file", "src/api.ts (añadiendo POST /invoices)", null, 10],
-    [8.6, "b2", "working", "Montando UI", "write_file", "src/components/InvoiceForm.tsx", null, 10],
-    [9.2, "planner", "handoff", "Repartiendo lotes", null, null, "w3", 34, "", null, "migracion.spec"],
-    [10, "w3", "thinking", "Leyendo especificación de la migración", null, null, null, 5],
-    [10.5, "planner", "idle", "Supervisando la línea", null, null, null, 40, "", planTasks("done", "done", "done")],
-    [12, "w3", "working", "Generando migración", "run_command", "pnpm drizzle-kit generate", null, 15],
-    [13, "b1", "working", "Ensamblando esquema JSON", "write_file", "src/schema/invoice.json", null, 30],
-    [14, "w3", "approval_needed", "Esperando permiso para migrar la base local", "run_command", "pnpm db:migrate", null, 20, "Necesita aprobación del jefe de planta"],
-    [16, "b2", "working", "Conectando formulario al API", "edit_file", "src/hooks/useInvoices.ts", null, 35],
-    [18, "w3", "working", "Migración aprobada, aplicando", "run_command", "pnpm db:migrate", null, 30],
-    [19, "b1", "handoff", "Enviando endpoints a revisión", null, null, "rev", 60, "Endpoints listos para revisión", null, "api.ts"],
-    [20, "b1", "completed", "Lote backend terminado", null, null, null, 120],
-    [21, "rev", "working", "Inspección de calidad en tests", "run_tests", "pnpm test src/api", null, 10],
-    [22, "b2", "handoff", "Enviando componente a revisión", null, null, "rev", 70, "", null, "InvoiceForm.tsx"],
-    [23, "b2", "completed", "Lote frontend terminado", null, null, null, 110],
-    [24, "w3", "handoff", "Enviando migración a revisión", null, null, "rev", 50, "", null, "0042_invoices.sql"],
-    [25, "w3", "completed", "Migración aplicada", null, null, null, 90],
-    [26, "rev", "approval_needed", "Test intermitente detectado", "run_tests", "invoices.spec.ts › retries", null, 20, "¿Reintentar la batería?"],
-    [28, "rev", "working", "Repitiendo batería de tests", "run_tests", "pnpm test --runInBand", null, 30],
-    [30, "rev", "handoff", "Enviando informe al juez", null, null, "judge", 60, "Informe de revisión listo", null, "informe-QA.md"],
-    [31, "rev", "completed", "Revisión superada", null, null, null, 130],
-    [32, "judge", "thinking", "Evaluando criterios de aceptación", null, null, null, 10],
-    [34, "judge", "working", "Verificando criterios", "check_acceptance", "acceptance.md 5/5", null, 40],
-    [36, "judge", "handoff", "Devolviendo lote validado", null, null, "planner", 80, "Lote validado", null, "Versión 1.0"],
-    [37, "judge", "completed", "Veredicto: aprobado", null, null, null, 200],
-    [38, "planner", "completed", "Entrega final lista", null, null, null, 150, "Entrega final lista para el cliente", planTasks("done", "done", "done")],
+    [0, "planner", "thinking", "Leyendo tu mensaje", null, null, null, 0, "", planTasks("doing", "todo", "todo")],
+    [1, "scout", "working", "Buscando en el código", "Grep", "useInvoices · src/", null, 5],
+    [2, "planner", "working", "Creando archivo", "Write", "docs/diseno-facturas.md", null, 10, "", planTasks("done", "doing", "todo")],
+    [3, "scout", "working", "Leyendo", "Read", "src/api/invoices.ts", null, 12],
+    [5, "scout", "handoff", "Entregando resultado", null, null, "planner", 20, "Mapa del código listo", null, "mapa-codigo.md"],
+    [6, "scout", "completed", "Resultado entregado", null, null, null, 40, "Exploración terminada"],
+    [7, "planner", "handoff", "Delegando: API", null, null, "b1", 30, "Diseño listo", planTasks("done", "done", "doing"), "diseño.md"],
+    [7.6, "planner", "handoff", "Delegando: formulario", null, null, "b2", 32, "", null, "diseño.md"],
+    [8, "b1", "working", "Editando", "Edit", "src/api.ts", null, 10, "", null, null, { prs: pr(7, { state: "draft", ci: "pending", review: "" }) }],
+    [8.6, "b2", "working", "Creando archivo", "Write", "src/components/InvoiceForm.tsx", null, 10],
+    [9.2, "planner", "handoff", "Delegando: migración", null, null, "w3", 34, "", null, "migracion.spec"],
+    [10, "w3", "thinking", "Leyendo tu mensaje", null, null, null, 5],
+    [10.5, "planner", "awaiting", "Esperando tu respuesta", null, null, null, 40, "Diseño repartido en tres sesiones: ¿algo más?", planTasks("done", "done", "done"), null, { waitKind: "reply", waitingSince: now - 4 * 60e3 }],
+    [12, "w3", "working", "Ejecutando", "Bash", "pnpm drizzle-kit generate", null, 15],
+    [13, "b1", "working", "Editando", "Edit", "src/schema/invoice.ts", null, 30],
+    [14, "w3", "approval_needed", "Esperando aprobación: Bash", "Bash", "pnpm db:migrate", null, 20, "Permiso pendiente: decide en el panel o en la terminal", null, null, { waitKind: "permission", waitingSince: now - 90e3 }],
+    [16, "b2", "working", "Editando", "Edit", "src/hooks/useInvoices.ts", null, 35],
+    [18, "w3", "working", "Ejecutando", "Bash", "pnpm db:migrate", null, 30],
+    [19, "b1", "handoff", "Delegando: revisión", null, null, "rev", 60, "Endpoints listos para revisión", null, "api.ts"],
+    [21, "rev", "working", "Ejecutando", "Bash", "pnpm test src/api", null, 10, "", null, null, { toolSince: now - 3 * 60e3 }],
+    [22, "b2", "awaiting", "Esperando tu respuesta", null, null, null, 70, "Formulario listo y PR abierta.", null, null, { waitKind: "reply", waitingSince: now - 12 * 60e3, prs: pr(8, { state: "open", ci: "pass", review: "approved" }) }],
+    [24, "w3", "working", "Ejecutando", "Bash", "pnpm test --filter migrations", null, 50, "", null, null, { toolSince: now - 2 * 60e3 }],
+    [26, "b1", "awaiting", "Esperando tu respuesta", null, null, null, 20, "¿Abro la PR ya o espero a la revisión?", null, null, { waitKind: "question", waitingSince: now - 6 * 60e3, prs: pr(7, { state: "open", ci: "fail", review: "required" }) }],
+    [30, "rev", "handoff", "Entregando resultado", null, null, "judge", 60, "Informe de revisión listo", null, "informe-QA.md"],
+    [31, "rev", "completed", "Resultado entregado", null, null, null, 130],
+    [32, "judge", "thinking", "Pensando el siguiente paso", null, null, null, 10],
+    [34, "judge", "working", "Leyendo", "Read", "acceptance.md", null, 40],
+    [36, "judge", "completed", "Resultado entregado", null, null, null, 200, "Criterios 5/5"],
   ];
   return rows.map((r) => {
-    const [t, key, state, currentTask, tool, toolDetail, to, xp, message, tasks, packageLabel] = r;
+    const [t, key, state, currentTask, tool, toolDetail, to, xp, message, tasks, packageLabel, extra] = r;
     const ev = Object.assign({ t, agentId: ids[key] }, A[key], { state, currentTask, xp });
     if (tool) ev.tool = tool;
     if (toolDetail) ev.toolDetail = toolDetail;
@@ -2020,7 +2121,7 @@ function buildDemoEvents() {
     if (message) ev.message = message;
     if (tasks) ev.tasks = tasks;
     if (packageLabel) ev.packageLabel = packageLabel;
-    return ev;
+    return Object.assign(ev, extra || {});
   });
 }
 
@@ -2184,6 +2285,28 @@ async function getTranscript(token, agentId, after, signal) {
   return list
     .filter((e) => e && typeof e.seq === "number" && LOG_KINDS[e.kind] && typeof e.text === "string")
     .map((e) => ({ seq: e.seq, ts: typeof e.ts === "number" ? e.ts : 0, kind: e.kind, text: e.text.slice(0, 4000) }));
+}
+
+/* ------------------------------------------------------------ day metrics */
+
+const STATS_POLL_MS = 30000;
+const NOTIFY_KEY = "pixel-factory-notify";
+const STAT_FIELDS = ["agentMs", "sessions", "turns", "prs", "waitedMs", "responses", "medianMs", "p75Ms", "dismissed"];
+
+/** Today's totals from the bridge (numbers only); { unavailable: true } when it keeps none (demo). */
+async function getStats(token, signal) {
+  const res = await fetch("/stats", { headers: { "X-Factory-Token": token }, cache: "no-store", signal });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (err) {
+    console.warn("pixel-factory: stats response was not JSON", err);
+  }
+  if (!res.ok) throw new Error((data && data.error) || "HTTP " + res.status);
+  if (!data || !data.available) return { unavailable: true };
+  const out = {};
+  for (const k of STAT_FIELDS) out[k] = typeof data[k] === "number" && Number.isFinite(data[k]) ? Math.max(0, data[k]) : 0;
+  return out;
 }
 
 /** Without a bridge (replay or cloud), the log is rebuilt from what the events carried. */
@@ -2365,6 +2488,10 @@ export default function PixelFactory() {
   const canvasRef = useRef(null);
   const engineRef = useRef(null);
   const tokenRef = useRef("");
+  const inputRef = useRef(null);
+  const notifyRef = useRef(false);
+  const selectRef = useRef(null);
+  const keyRef = useRef(null);
   const [, setVersion] = useState(0);
   const [, setClock] = useState(0);
   const [selected, setSelected] = useState(null);
@@ -2380,10 +2507,22 @@ export default function PixelFactory() {
   const [toast, setToast] = useState(null);
   const [busy, setBusy] = useState(false);
   const [manualCopy, setManualCopy] = useState("");
-  const [logTab, setLogTab] = useState("log");
+  const [logTab, setLogTab] = useState("roster");
   const [stageW, setStageW] = useState(1200);
   const [viewH, setViewH] = useState(typeof window !== "undefined" ? window.innerHeight : 900);
   const [trx, setTrx] = useState({ agentId: "", entries: [], error: "" });
+  const [view, setView] = useState("plant");
+  const [stats, setStats] = useState({ data: null, error: "" });
+  const [help, setHelp] = useState(false);
+  const [notify, setNotify] = useState(() => {
+    try {
+      return typeof window !== "undefined" && window.localStorage.getItem(NOTIFY_KEY) === "1" && typeof Notification !== "undefined" && Notification.permission === "granted";
+    } catch (err) {
+      console.warn("pixel-factory: notification preference unreadable", err);
+      return false;
+    }
+  });
+  notifyRef.current = notify;
   const trxLastRef = useRef(0);
   const logBoxRef = useRef(null);
   const logStickRef = useRef(true);
@@ -2392,6 +2531,22 @@ export default function PixelFactory() {
     engineRef.current = createEngine({
       onChange: () => setVersion((v) => (v + 1) % 1e9),
       onReplay: (info) => setReplay(info),
+      // A session just started needing the user: tell them if they are looking elsewhere. Name and kind only.
+      onAttention: (a) => {
+        if (!notifyRef.current || typeof Notification === "undefined" || Notification.permission !== "granted") return;
+        if (document.visibilityState === "visible" && document.hasFocus()) return;
+        try {
+          const kind = a.state === "approval_needed" && !a.waitKind ? "permission" : a.waitKind || "reply";
+          const n = new Notification("Fábrica Pixel · te toca", { body: a.name + ": " + (WAIT_KIND[kind] || "respuesta lista"), tag: "pf-" + a.id });
+          n.onclick = () => {
+            window.focus();
+            if (selectRef.current) selectRef.current(a.id);
+            n.close();
+          };
+        } catch (err) {
+          console.error("pixel-factory: desktop notice failed", err);
+        }
+      },
     });
   }
   const engine = engineRef.current;
@@ -2610,6 +2765,45 @@ export default function PixelFactory() {
     const el = logBoxRef.current;
     if (el && logStickRef.current) el.scrollTop = el.scrollHeight;
   }, [trx.entries.length, selected]);
+  // Today's metrics: polled every 30 s while the tab is visible.
+  useEffect(() => {
+    if (!canCommand) return undefined;
+    let stopped = false;
+    let ctl = null;
+    let timer = 0;
+    const tick = async () => {
+      if (stopped) return;
+      if (document.visibilityState === "visible") {
+        ctl = new AbortController();
+        try {
+          const data = await getStats(tokenRef.current, ctl.signal);
+          if (!stopped) setStats({ data, error: "" });
+        } catch (err) {
+          if (stopped || ctl.signal.aborted) return;
+          console.error("pixel-factory: stats fetch failed", err);
+          setStats((cur) => ({ ...cur, error: err && err.message ? err.message : "desconocido" }));
+        }
+      }
+      if (!stopped) timer = setTimeout(tick, STATS_POLL_MS);
+    };
+    tick();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+      if (ctl) ctl.abort();
+    };
+  }, [canCommand]);
+  useEffect(() => {
+    engine.setVisible(view === "plant");
+  }, [engine, view]);
+  // Shortcuts: one listener for the page's life, calling whatever handler the latest render left in keyRef.
+  useEffect(() => {
+    const onKey = (e) => {
+      if (keyRef.current) keyRef.current(e);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const skillsReady = skillInfo.agentId === selected && !skillInfo.loading && !skillInfo.error;
   const slash = canCommand && !acClosed ? /^\/(\S*)$/.exec(orderText) : null;
   const suggestions = slash && skillsReady ? matchSkills(skillInfo.skills, slash[1], SKILL_SUGGESTIONS) : null;
@@ -2642,6 +2836,42 @@ export default function PixelFactory() {
     engine.select(null);
     setSelected(null);
   }, [engine]);
+  selectRef.current = select;
+  const toggleNotify = useCallback(async () => {
+    if (notify) {
+      setNotify(false);
+      try {
+        window.localStorage.setItem(NOTIFY_KEY, "0");
+      } catch (err) {
+        console.warn("pixel-factory: notification preference not saved", err);
+      }
+      return;
+    }
+    if (typeof Notification === "undefined") {
+      setToast({ ok: false, text: "Este navegador no admite avisos de escritorio" });
+      return;
+    }
+    let perm = Notification.permission;
+    if (perm === "default") {
+      try {
+        perm = await Notification.requestPermission();
+      } catch (err) {
+        console.error("pixel-factory: notification permission request failed", err);
+        perm = "denied";
+      }
+    }
+    if (perm !== "granted") {
+      setToast({ ok: false, text: "Avisos bloqueados: permítelos para localhost en el navegador" });
+      return;
+    }
+    setNotify(true);
+    try {
+      window.localStorage.setItem(NOTIFY_KEY, "1");
+    } catch (err) {
+      console.warn("pixel-factory: notification preference not saved", err);
+    }
+    setToast({ ok: true, text: "Te avisaré cuando una sesión te necesite y no estés mirando" });
+  }, [notify]);
 
   const act = useCallback(
     async (kind, extra) => {
@@ -2666,6 +2896,17 @@ export default function PixelFactory() {
           setBusy(false);
         }
         return;
+      }
+      if (kind === "dismiss") {
+        if (agent.state !== "awaiting" || agent.approval) {
+          setToast({ ok: false, text: "Solo se marca como hecha una sesión con la respuesta lista" });
+          return;
+        }
+        if (!canCommand) {
+          engine.applyLive({ agentId: agent.id, state: "idle", currentTask: "Revisada", message: "" });
+          setToast({ ok: true, text: "Marcada como hecha en esta vista" });
+          return;
+        }
       }
       if (!canCommand) {
         const text = instructionFor(agent, kind, orderText, extra);
@@ -2793,20 +3034,14 @@ export default function PixelFactory() {
   }[mode] || ["REPLAY", "#60a5fa"];
 
   const all = Array.from(world.agents.values());
-  const counts = { planning: 0, assembly: 0, qa: 0 };
-  let active = 0;
-  let totalXp = 0;
-  for (const a of all) {
-    counts[a.zone] += 1;
-    if (ACTIVE_STATES.has(a.state)) active += 1;
-    totalXp += a.xp;
-  }
-  const factoryLevel = Math.floor(totalXp / 500) + 1;
-  const factoryPct = (totalXp % 500) / 5;
-  const roster = all.sort(
-    (a, b) => ZONES.findIndex((z) => z.id === a.zone) - ZONES.findIndex((z) => z.id === b.zone) || a.order - b.order,
-  );
-
+  const counts = { attention: 0, working: 0, paused: 0 };
+  for (const a of all) counts[laneOf(a)] += 1;
+  useEffect(() => {
+    document.title = (counts.attention ? "(" + counts.attention + ") " : "") + "Fábrica Pixel";
+  }, [counts.attention]);
+  const roster = queueOrder(all);
+  const nowMs = Date.now();
+  const oldestWait = roster.reduce((m, a) => (laneOf(a) === "attention" && a.waitingSince && (!m || a.waitingSince < m) ? a.waitingSince : m), 0);
   const banner =
     mode === "bridge-detected"
       ? "Hay un bridge local en marcha. Abre el enlace con token que imprimió local-bridge.mjs para ver la planta en vivo."
@@ -2815,39 +3050,75 @@ export default function PixelFactory() {
         : mode === "auth-error"
           ? "El bridge rechazó el token (¿se reinició?). Abre la URL nueva que imprimió."
           : null;
-
+  const laneChip = (id) =>
+    h(
+      "span",
+      { key: "c" + id, style: Object.assign({}, ST.chip("#1c2536", LANE_BY_ID[id].color), { border: "2px solid #0b0d10" }) },
+      LANE_BY_ID[id].label + " " + counts[id],
+    );
   const topRight = h(
     "div",
     { style: { position: "absolute", top: 8, right: 8, display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" } },
     h("span", { style: ST.chip(modeBadge[1]) }, modeBadge[0]),
-    h("span", { style: Object.assign({}, ST.chip("#1c2536", "#cbd5e1"), { border: "2px solid #0b0d10" }) }, "LAB " + counts.planning + " · ENS " + counts.assembly + " · QA " + counts.qa),
-    h("button", { style: btnStyle("#cbd5e1"), onClick: () => engine.zoomBy(-1), title: "Alejar" }, "−"),
-    h("button", { style: btnStyle("#cbd5e1"), onClick: () => engine.zoomBy(1), title: "Acercar" }, "+"),
-    h("button", { style: btnStyle("#cbd5e1"), onClick: () => engine.fit(), title: "Ajustar cámara" }, "AJUSTAR"),
+    laneChip("attention"),
+    laneChip("working"),
+    laneChip("paused"),
+    h(
+      "span",
+      { style: { display: "inline-flex" } },
+      h("button", { style: btnStyle(view === "plant" ? "#fbbf24" : "#64748b"), onClick: () => setView("plant"), title: "Vista de planta (v)" }, "PLANTA"),
+      h("button", { style: btnStyle(view === "table" ? "#fbbf24" : "#64748b"), onClick: () => setView("table"), title: "Vista de tabla (v)" }, "TABLA"),
+    ),
+    h(
+      "button",
+      { style: btnStyle(notify ? "#22c55e" : "#64748b"), onClick: toggleNotify, title: notify ? "Avisos de escritorio activados: pulsa para quitarlos" : "Avisarme cuando una sesión me necesite" },
+      notify ? "🔔 AVISOS" : "🔕 AVISOS",
+    ),
+    view === "plant" ? h("button", { style: btnStyle("#cbd5e1"), onClick: () => engine.zoomBy(-1), title: "Alejar" }, "−") : null,
+    view === "plant" ? h("button", { style: btnStyle("#cbd5e1"), onClick: () => engine.zoomBy(1), title: "Acercar" }, "+") : null,
+    view === "plant" ? h("button", { style: btnStyle("#cbd5e1"), onClick: () => engine.fit(), title: "Ajustar cámara" }, "AJUSTAR") : null,
+    h("button", { style: btnStyle("#cbd5e1"), onClick: () => setHelp((x) => !x), title: "Atajos de teclado (?)" }, "?"),
   );
-
-  const xpPanel = h(
+  const st = stats.data;
+  const statRow = (label, value, color) =>
+    h(
+      "div",
+      { key: label, style: { display: "flex", justifyContent: "space-between", gap: 8, padding: "2px 0", borderBottom: "1px dashed #26324a" } },
+      h("span", { style: { color: "#94a3b8" } }, label),
+      h("span", { style: { color: color || "#e5e7eb", fontWeight: 800, textAlign: "right" } }, value),
+    );
+  const statsPanel = h(
     "div",
-    { style: Object.assign({}, PANEL, { padding: "8px 10px" }) },
+    { style: Object.assign({}, PANEL, { padding: "8px 10px", fontSize: 11 }) },
     h(
       "div",
-      { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline" } },
-      h("span", { style: ST.title }, "FACTORY XP"),
-      h("span", { style: { color: "#fbbf24", fontWeight: 900, textShadow: SHADOW_TEXT } }, "NV " + factoryLevel + " · " + totalXp + " XP"),
+      { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 4 } },
+      h("span", { style: ST.title }, "HOY"),
+      h("span", { style: { color: "#64748b", fontSize: 10 } }, canCommand ? "sesiones de hoy" : ""),
     ),
-    h(
-      "div",
-      { style: { height: 14, marginTop: 6, background: "#0b1220", border: "3px solid #0b0d10", boxShadow: "inset 0 0 0 1px #4a5d7e", position: "relative" } },
-      h("div", {
-        style: {
-          width: factoryPct + "%", height: "100%",
-          background: "linear-gradient(90deg,#f59e0b 0%,#fbbf24 55%,#22d3ee 55%,#38bdf8 100%)",
-        },
-      }),
+    statRow(
+      "Ahora te esperan",
+      counts.attention ? counts.attention + (oldestWait ? " · la más antigua " + humanDur(nowMs - oldestWait) : "") : "nadie",
+      counts.attention ? "#facc15" : "#4ade80",
     ),
-    h("div", { style: { marginTop: 6, fontWeight: 900, letterSpacing: 1, textShadow: SHADOW_TEXT } }, "AGENTES ACTIVOS: " + active + " / " + all.length),
+    statRow("Trabajando solas", String(counts.working), "#38bdf8"),
+    !canCommand || (st && st.unavailable)
+      ? h(
+          "div",
+          { key: "nb", style: { color: "#64748b", marginTop: 6, lineHeight: 1.45 } },
+          canCommand ? "Modo demo: las métricas del día salen de los logs reales." : "El resto de métricas solo existe con el bridge local.",
+        )
+      : stats.error && !st
+        ? h("div", { key: "er", style: { color: "#f87171", marginTop: 6 } }, "No se pudieron leer las métricas: " + stats.error)
+        : !st
+          ? h("div", { key: "ld", style: { color: "#64748b", marginTop: 6 } }, "Calculando las métricas del día…")
+          : [
+              statRow("Trabajo de agentes", humanDur(st.agentMs) + " · " + st.sessions + " sesiones"),
+              statRow("Te esperaron", humanDur(st.waitedMs), st.waitedMs > st.agentMs / 2 ? "#fb923c" : "#e5e7eb"),
+              statRow("Respuestas", st.responses ? st.responses + " · mediana " + humanDur(st.medianMs) + " · p75 " + humanDur(st.p75Ms) : "0"),
+              statRow("Turnos · PRs · hechas", st.turns + " · " + st.prs + " · " + st.dismissed),
+            ],
   );
-
   const logRows = world.log.slice(-40).reverse();
   const questPanel = h(
     "div",
@@ -2855,9 +3126,9 @@ export default function PixelFactory() {
     h(
       "div",
       { style: { display: "flex", alignItems: "center", gap: 4, padding: "5px 8px", background: "#26324a", borderBottom: "2px solid #0b0d10" } },
-      h("span", { style: Object.assign({}, ST.title, { flex: 1 }) }, "QUEST LOG"),
-      h("button", { onClick: () => setLogTab("log"), style: btnStyle(logTab === "log" ? "#fbbf24" : "#64748b") }, "REGISTRO"),
-      h("button", { onClick: () => setLogTab("roster"), style: btnStyle(logTab === "roster" ? "#fbbf24" : "#64748b") }, "OPERADORES"),
+      h("span", { style: Object.assign({}, ST.title, { flex: 1 }) }, logTab === "log" ? "ACTIVIDAD" : "SESIONES"),
+      h("button", { onClick: () => setLogTab("roster"), style: btnStyle(logTab === "roster" ? "#fbbf24" : "#64748b") }, "SESIONES"),
+      h("button", { onClick: () => setLogTab("log"), style: btnStyle(logTab === "log" ? "#fbbf24" : "#64748b") }, "ACTIVIDAD"),
     ),
     h(
       "div",
@@ -2871,10 +3142,9 @@ export default function PixelFactory() {
                 h("span", { style: { color: "#94a3b8" } }, String(e.seq).padStart(3, "0") + ": "),
                 h("span", { style: { color: STATE_INFO[e.state] ? STATE_INFO[e.state].color : "#e5e7eb", fontWeight: 800 } }, e.name),
                 h("span", { style: { color: "#e5e7eb" } }, " → " + e.text),
-                e.xp ? h("span", { style: { color: "#fbbf24", fontWeight: 800 } }, " (+" + e.xp + " XP)") : null,
               ),
             )
-          : h("div", { style: { color: "#64748b" } }, "Sin misiones todavía.")
+          : h("div", { style: { color: "#64748b" } }, "Sin actividad todavía.")
         : roster.length
           ? roster.map((a) =>
               h(
@@ -2885,20 +3155,23 @@ export default function PixelFactory() {
                   style: {
                     display: "flex", width: "100%", alignItems: "center", gap: 6, textAlign: "left", fontFamily: MONO,
                     fontSize: 11, background: a.id === selected ? "#3a3208" : "#141b29", color: "#e5e7eb",
-                    border: "2px solid #0b0d10", borderLeft: "5px solid " + ZONE_BY_ID[a.zone].color, padding: "3px 6px",
+                    border: "2px solid #0b0d10", borderLeft: "5px solid " + LANE_BY_ID[laneOf(a)].color, padding: "3px 6px",
                     cursor: "pointer", marginBottom: 3,
                   },
                 },
                 h("span", { style: { width: 8, height: 8, background: STATE_INFO[a.state].color, border: "1px solid #000", flex: "0 0 auto" } }),
                 h("span", { style: { flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, a.name),
                 a.background && a.background.length ? h("span", { style: { color: "#7dd3fc", fontSize: 9, fontWeight: 800 } }, "⚙" + a.background.length) : null,
-                h("span", { style: { color: STATE_INFO[a.state].color, fontSize: 9, fontWeight: 800 } }, STATE_INFO[a.state].label),
+                h(
+                  "span",
+                  { style: { color: laneOf(a) === "attention" ? "#facc15" : STATE_INFO[a.state].color, fontSize: 9, fontWeight: 800, whiteSpace: "nowrap" } },
+                  laneOf(a) === "attention" ? waitLine(a, nowMs) : STATE_INFO[a.state].label,
+                ),
               ),
             )
-          : h("div", { style: { color: "#64748b" } }, "Aún no hay operadores en planta."),
+          : h("div", { style: { color: "#64748b" } }, "No hay sesiones abiertas."),
     ),
   );
-
   const placeholder = (text) => h("div", { style: { padding: 14, color: "#64748b", lineHeight: 1.5 } }, text);
   let sessionPanel;
   let controlPanel;
@@ -2906,18 +3179,17 @@ export default function PixelFactory() {
     sessionPanel = h(
       Window,
       { title: "REGISTRO DE SESIÓN", style: { minHeight: narrow ? 200 : 0, minWidth: 0, flex: 1, width: "100%" } },
-      placeholder("Elige una estación en la planta o en OPERADORES para ver su registro: tus mensajes, lo que responde Claude, cada herramienta y lo que corre en segundo plano."),
+      placeholder("Elige una sesión (clic, j/k o n) para ver su registro: tus mensajes, lo que responde Claude, cada herramienta y lo que corre en segundo plano."),
     );
     controlPanel = h(
       Window,
       { title: canCommand ? "CONTROL LOCAL" : "CONTROL · MODO NUBE", style: { minHeight: narrow ? 120 : 0, minWidth: 0, flex: 1, width: "100%" } },
-      placeholder("Selecciona una estación para aprobar, responder o enviarle órdenes."),
+      placeholder("Selecciona una sesión para aprobar, responder, marcarla como hecha o enviarle órdenes."),
     );
   } else {
     const zone = ZONE_BY_ID[agent.zone];
     const info = STATE_INFO[agent.state];
-    const level = Math.floor(agent.xp / 100) + 1;
-    const xpPct = agent.xp % 100;
+    const lane = LANE_BY_ID[laneOf(agent)];
     const ap = agent.approval;
     const remaining = ap && ap.expiresAt ? Math.max(0, Math.ceil((ap.expiresAt - Date.now()) / 1000)) : null;
     const apExpired = ap ? ap.expired || (remaining !== null && remaining <= 0) : true;
@@ -3071,9 +3343,10 @@ export default function PixelFactory() {
         h(
           "div",
           { style: { display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap", fontSize: 11 } },
+          h("span", { style: ST.chip(lane.color) }, lane.label),
           h("span", { style: ST.chip(info.color) }, info.label),
-          h("span", { style: { color: zone.color, fontWeight: 800 } }, zone.label),
-          h("span", { style: { color: "#94a3b8" } }, "· " + (agent.role || "Operador de línea") + " · " + AVATAR_LABEL[agentKind(agent)]),
+          laneOf(agent) === "working" ? h("span", { style: { color: zone.color, fontWeight: 800 } }, zone.activity) : null,
+          h("span", { style: { color: "#94a3b8" } }, "· " + (agent.role || "Sesión")),
         ),
         agent.ticket || (agent.prs && agent.prs.length)
           ? h(
@@ -3083,21 +3356,20 @@ export default function PixelFactory() {
               (agent.prs || [])
                 .slice()
                 .reverse()
-                .map((p) => refLink("pr" + p.number, "⑂ PR #" + p.number, p.url, "#4ade80", (p.repo ? p.repo + " " : "") + "PR #" + p.number)),
+                .map((p) => {
+                  const sum = prSummary(p);
+                  return refLink("pr" + p.number, "⑂ " + sum.text, p.url, sum.color, (p.repo ? p.repo + " " : "") + sum.text);
+                }),
             )
           : null,
         h(
           "div",
           { style: { display: "flex", alignItems: "center", gap: 6, fontSize: 11, minWidth: 0 } },
           h("span", { style: { color: "#94a3b8" } }, "Ahora:"),
-          h("span", { style: { color: "#fbbf24", fontWeight: 800, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, plateLine(agent)),
-          h("span", { style: { marginLeft: "auto", color: "#94a3b8", flexShrink: 0 } }, "NV " + level),
-          h(
-            "div",
-            { style: { width: 80, height: 8, background: "#0b1220", border: "2px solid #0b0d10", flexShrink: 0 } },
-            h("div", { style: { width: xpPct + "%", height: "100%", background: "linear-gradient(90deg,#16a34a,#4ade80)" } }),
-          ),
-          h("span", { style: { color: "#86efac", fontSize: 10, flexShrink: 0 } }, agent.xp + " XP"),
+          h("span", { style: { color: "#fbbf24", fontWeight: 800, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, plateLine(agent, nowMs)),
+          laneOf(agent) === "attention" && agent.state !== "awaiting" && agent.waitingSince
+            ? h("span", { style: { marginLeft: "auto", color: "#facc15", fontWeight: 800, flexShrink: 0 } }, "esperando " + humanDur(nowMs - agent.waitingSince))
+            : null,
         ),
       ),
     );
@@ -3190,6 +3462,7 @@ export default function PixelFactory() {
     );
 
     const send = () => act(replyMode && canCommand ? "reply" : "command");
+    const canDismiss = agent.state === "awaiting" && !ap;
     controlPanel = h(
       Window,
       { title: canCommand ? "CONTROL LOCAL" : "CONTROL · MODO NUBE", style: { minHeight: 0, minWidth: 0, flex: 1, width: "100%" } },
@@ -3205,26 +3478,35 @@ export default function PixelFactory() {
               { style: Object.assign(btnStyle("#22c55e", answerDisabled, true), { fontSize: 13, padding: "10px" }), disabled: answerDisabled, onClick: () => act("answer", answers) },
               canCommand ? "➤ RESPONDER" : "⧉ COPIAR RESPUESTA",
             )
-          : isTextQ
-            ? null
-            : h(
+          : null,
+        permissionCard
+          ? h(
+              "button",
+              { style: Object.assign(btnStyle("#22c55e", approveDisabled, true), { fontSize: 13, padding: "10px" }), disabled: approveDisabled, onClick: () => act("approve") },
+              "✔ APROBAR",
+            )
+          : null,
+        h(
+          "div",
+          { style: { display: "grid", gridTemplateColumns: permissionCard || canDismiss ? "1fr 1fr" : "1fr", gap: 6 } },
+          permissionCard
+            ? h("button", { style: btnStyle("#fb923c", denyDisabled, true), disabled: denyDisabled, onClick: () => act("deny") }, "✖ DENEGAR")
+            : null,
+          canDismiss
+            ? h(
                 "button",
-                { style: Object.assign(btnStyle("#22c55e", approveDisabled, true), { fontSize: 13, padding: "10px" }), disabled: approveDisabled, onClick: () => act("approve") },
-                "✔ APROBAR LOTE",
-              ),
-        isQuestion || isTextQ
-          ? h("button", { style: btnStyle("#ef4444", busy, true), disabled: busy, onClick: () => act("stop") }, "⛔ DETENER LÍNEA")
-          : h(
-              "div",
-              { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 } },
-              h("button", { style: btnStyle("#fb923c", denyDisabled, true), disabled: denyDisabled, onClick: () => act("deny") }, "✖ DENEGAR"),
-              h("button", { style: btnStyle("#ef4444", busy, true), disabled: busy, onClick: () => act("stop") }, "⛔ DETENER LÍNEA"),
-            ),
+                { style: btnStyle("#22c55e", busy, true), disabled: busy, onClick: () => act("dismiss"), title: "Ya la he leído: sácala de TE TOCA (e)" },
+                "✓ HECHO",
+              )
+            : null,
+          h("button", { style: btnStyle("#ef4444", busy, true), disabled: busy, onClick: () => act("stop") }, "⛔ DETENER"),
+        ),
         h("div", { style: ST.title }, replyMode ? "TU RESPUESTA" : "COMANDO"),
         h(
           "div",
           { style: { display: "flex", gap: 6 } },
           h("input", {
+            ref: inputRef,
             value: orderText,
             maxLength: 2000,
             onChange: (e) => {
@@ -3250,6 +3532,10 @@ export default function PixelFactory() {
               if (e.key === "Escape" && slash) {
                 e.preventDefault();
                 setAcClosed(true);
+                return;
+              }
+              if (e.key === "Escape") {
+                e.currentTarget.blur();
                 return;
               }
               if (e.key === "Enter") send();
@@ -3284,13 +3570,177 @@ export default function PixelFactory() {
             ? "Tu respuesta despierta a la sesión en cuanto la envías. Si escribes en la terminal, esta pregunta se cierra."
             : canCommand
               ? "La orden llega a la sesión en su siguiente herramienta o al terminar el turno."
-              : "Modo nube: los botones copian la instrucción dirigida a este operador.",
+              : "Modo nube: los botones copian la instrucción dirigida a esta sesión.",
         ),
       ),
     );
   }
 
-  const controls = isLive
+  // Keyboard: the same queue order as the plant, the table and the session list. Approving a permission stays a click.
+  keyRef.current = (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const t = e.target;
+    const tag = t && t.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+    const k = e.key;
+    if (tag === "BUTTON" && (k === "Enter" || k === " ")) return;
+    const ids = roster.map((a) => a.id);
+    const move = (d) => {
+      if (!ids.length) return;
+      const i = ids.indexOf(selected);
+      select(ids[i < 0 ? (d > 0 ? 0 : ids.length - 1) : (i + d + ids.length) % ids.length]);
+    };
+    if (k === "j" || k === "ArrowDown") {
+      e.preventDefault();
+      move(1);
+    } else if (k === "k" || k === "ArrowUp") {
+      e.preventDefault();
+      move(-1);
+    } else if (k === "n") {
+      const waiting = roster.filter((a) => laneOf(a) === "attention");
+      if (!waiting.length) {
+        setToast({ ok: true, text: "Ahora no te espera ninguna sesión" });
+        return;
+      }
+      const i = waiting.findIndex((a) => a.id === selected);
+      select(waiting[(i + 1) % waiting.length].id);
+    } else if (k === "r" || k === "Enter") {
+      if (agent && inputRef.current) {
+        e.preventDefault();
+        inputRef.current.focus();
+      }
+    } else if (k === "e") {
+      if (agent) act("dismiss");
+    } else if (/^[1-9]$/.test(k) && agent && agent.approval) {
+      // Digits pick an option of the pending question; sending is still Enter or the button.
+      const ap = agent.approval;
+      const idx = Number(k) - 1;
+      if (ap.kind === "text_question" && ap.options[idx]) {
+        e.preventDefault();
+        setOrderText(ap.options[idx]);
+        if (inputRef.current) inputRef.current.focus();
+      } else if (ap.kind === "question" && ap.questions.length === 1 && ap.questions[0].options[idx]) {
+        const q = ap.questions[0];
+        const label = q.options[idx].label;
+        setQDraft((d) => {
+          const base = d.rid === ap.requestId ? d : { rid: ap.requestId, picks: {}, other: {} };
+          const cur = base.picks[0] || [];
+          const has = cur.indexOf(label) >= 0;
+          const picked = q.multiSelect ? (has ? cur.filter((x) => x !== label) : cur.concat(label)) : [label];
+          return { rid: ap.requestId, picks: Object.assign({}, base.picks, { 0: picked }), other: Object.assign({}, base.other, { 0: "" }) };
+        });
+      }
+    } else if (k === "v") {
+      setView((v) => (v === "plant" ? "table" : "plant"));
+    } else if (k === "?") {
+      setHelp((x) => !x);
+    } else if (k === "Escape") {
+      if (help) setHelp(false);
+      else closeInspector();
+    }
+  };
+  const tdS = { padding: "5px 8px", verticalAlign: "top", borderBottom: "1px solid #1e293b" };
+  const thS = {
+    textAlign: "left", padding: "5px 8px", color: "#94a3b8", fontSize: 10, letterSpacing: 1, position: "sticky", top: 0,
+    background: "#1c2536", borderBottom: "2px solid #0b0d10", whiteSpace: "nowrap",
+  };
+  const tableView =
+    view === "table"
+      ? h(
+          "div",
+          { style: { position: "absolute", inset: 0, paddingTop: 42, overflow: "auto", background: "#11141a" } },
+          roster.length
+            ? h(
+                "table",
+                { style: { width: "100%", borderCollapse: "collapse", fontFamily: MONO, fontSize: 12, color: "#e5e7eb" } },
+                h(
+                  "thead",
+                  null,
+                  h("tr", null, ...["CARRIL", "SESIÓN", "AHORA", "TIEMPO", "PR", "⚙"].map((t) => h("th", { key: t, style: thS }, t))),
+                ),
+                h(
+                  "tbody",
+                  null,
+                  roster.map((a) => {
+                    const ln = LANE_BY_ID[laneOf(a)];
+                    const pr = a.prs && a.prs.length ? a.prs[a.prs.length - 1] : null;
+                    const sum = pr ? prSummary(pr) : null;
+                    const time =
+                      ln.id === "attention" && a.waitingSince
+                        ? humanDur(nowMs - a.waitingSince)
+                        : a.state === "working" && a.toolSince
+                          ? clockDur(nowMs - a.toolSince)
+                          : "";
+                    return h(
+                      "tr",
+                      {
+                        key: "t" + a.id,
+                        onClick: () => select(a.id),
+                        style: { cursor: "pointer", background: a.id === selected ? "#3a3208" : "transparent" },
+                      },
+                      h(
+                        "td",
+                        { style: Object.assign({}, tdS, { borderLeft: "5px solid " + ln.color, whiteSpace: "nowrap" }) },
+                        h("div", { style: { color: ln.color, fontWeight: 900, fontSize: 10 } }, ln.label),
+                        h("div", { style: { color: STATE_INFO[a.state].color, fontSize: 10 } }, STATE_INFO[a.state].label),
+                      ),
+                      h("td", { style: Object.assign({}, tdS, { fontWeight: 800, color: "#fbbf24", maxWidth: 260 }) }, a.name),
+                      h("td", { style: Object.assign({}, tdS, { color: "#cbd5e1" }) }, plateLine(a, nowMs)),
+                      h("td", { style: Object.assign({}, tdS, { whiteSpace: "nowrap", color: ln.id === "attention" ? "#facc15" : "#94a3b8", fontWeight: 800 }) }, time),
+                      h(
+                        "td",
+                        { style: Object.assign({}, tdS, { whiteSpace: "nowrap" }) },
+                        pr ? refLink("tp" + a.id, "⑂ " + sum.text, pr.url, sum.color, (pr.repo ? pr.repo + " " : "") + sum.text) : null,
+                      ),
+                      h("td", { style: Object.assign({}, tdS, { color: "#7dd3fc", fontWeight: 800 }) }, a.background && a.background.length ? "⚙" + a.background.length : ""),
+                    );
+                  }),
+                ),
+              )
+            : h("div", { style: { padding: 16, color: "#64748b" } }, "No hay sesiones abiertas."),
+        )
+      : null;
+  const SHORTCUTS = [
+    ["j / k  ·  ↓ / ↑", "Siguiente / anterior sesión"],
+    ["n", "Siguiente sesión que te espera"],
+    ["r  ·  Enter", "Escribir la respuesta u orden"],
+    ["1 … 9", "Elegir una opción de la pregunta (Enter envía)"],
+    ["e", "HECHO: sacar de TE TOCA una respuesta ya leída"],
+    ["v", "Cambiar entre planta y tabla"],
+    ["Esc", "Salir de la caja de texto / cerrar la sesión"],
+    ["?", "Esta ayuda"],
+  ];
+  const helpBox = help
+    ? h(
+        "div",
+        {
+          onClick: () => setHelp(false),
+          style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.55)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 20 },
+        },
+        h(
+          "div",
+          { onClick: (e) => e.stopPropagation() },
+          h(
+          Window,
+          { title: "ATAJOS DE TECLADO", onClose: () => setHelp(false), style: { width: 460, maxWidth: "92vw" } },
+          h(
+            "div",
+            { style: { padding: 12, display: "grid", gridTemplateColumns: "auto 1fr", gap: "6px 14px", fontSize: 12 } },
+            SHORTCUTS.map(([k, d]) => [
+              h("span", { key: "k" + k, style: { color: "#fbbf24", fontWeight: 900, whiteSpace: "nowrap" } }, k),
+              h("span", { key: "d" + k, style: { color: "#e5e7eb" } }, d),
+            ]),
+            h(
+              "span",
+              { key: "note", style: { gridColumn: "1 / -1", color: "#94a3b8", fontSize: 10, marginTop: 6, lineHeight: 1.45 } },
+              "Los permisos se aprueban con clic, nunca con una tecla suelta. Los atajos no actúan mientras escribes.",
+            ),
+          ),
+          ),
+        ),
+      )
+    : null;
+  const controls = isLive || view === "table"
     ? null
     : h(
         "div",
@@ -3322,7 +3772,7 @@ export default function PixelFactory() {
 
   // The factory takes the top of the screen at its natural aspect (capped); the panel below gets the rest.
   const stageH = Math.max(narrow ? 200 : 240, engine.fittedHeight(stageW, Math.round(viewH * (narrow ? 0.5 : 0.58))));
-  const leftCol = h("div", { key: "left", style: { display: "flex", flexDirection: "column", gap: 8, minHeight: 0, minWidth: 0 } }, xpPanel, questPanel);
+  const leftCol = h("div", { key: "left", style: { display: "flex", flexDirection: "column", gap: 8, minHeight: 0, minWidth: 0 } }, statsPanel, questPanel);
   const dock = h(
     "div",
     {
@@ -3339,7 +3789,8 @@ export default function PixelFactory() {
     h(
       "div",
       { ref: stageRef, style: Object.assign({}, ST.stage, { height: stageH }) },
-      h("canvas", { ref: canvasRef, style: ST.canvas }),
+      h("canvas", { ref: canvasRef, style: Object.assign({}, ST.canvas, view === "table" ? { visibility: "hidden" } : null) }),
+      tableView,
       topRight,
       banner
         ? h("div", { style: Object.assign({}, PANEL, { position: "absolute", top: 44, left: "50%", transform: "translateX(-50%)", padding: "6px 12px", maxWidth: "80%", background: "#312e81" }) }, banner)
@@ -3359,5 +3810,6 @@ export default function PixelFactory() {
       controls,
     ),
     dock,
+    helpBox,
   );
 }

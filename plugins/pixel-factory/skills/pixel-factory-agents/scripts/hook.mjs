@@ -7,7 +7,7 @@
  * pid alive, and the bridge proves it knows the run token). Then it:
  *  - PermissionRequest: shows the request in the factory and waits up to PIXEL_FACTORY_APPROVAL_WAIT_MS for an
  *    APROBAR/DENEGAR decision signed by the bridge; on timeout it prints nothing and the terminal dialog appears.
- *  - PreToolUse: a pending DETENER LÍNEA denies the tool and tells Claude to stop and wait; an AskUserQuestion is shown
+ *  - PreToolUse: a pending DETENER denies the tool and tells Claude to stop and wait; an AskUserQuestion is shown
  *    in the factory and answered from it (allow + updatedInput.answers) when a panel is open.
  *  - PostToolUse / UserPromptSubmit: delivers queued orders as additionalContext.
  *  - Stop / SubagentStop: if orders are queued, blocks the stop once so Claude handles them.

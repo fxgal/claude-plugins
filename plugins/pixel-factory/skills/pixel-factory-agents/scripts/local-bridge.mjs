@@ -42,7 +42,14 @@ const MAX_BODY = 64 * 1024;
 const TAIL_BYTES = 256 * 1024;
 const MAX_READ = 8 * 1024 * 1024;
 const MAX_LINE = 4 * 1024 * 1024;
-const IDLE_MS = 2 * 60 * 1000;
+/** Quiet time before a working station counts as idle (PIXEL_FACTORY_IDLE_MS, for tests; at least 10 s). */
+const IDLE_MS = Math.max(10000, Number(process.env.PIXEL_FACTORY_IDLE_MS) || 2 * 60 * 1000);
+/** A tool call without its result keeps the station working (long tests, builds) for at most this long. */
+const TOOL_STALE_MS = 30 * 60 * 1000;
+/** How often the latest PR of each visible session refreshes its state, CI and review with gh. */
+const PR_STATUS_MS = 3 * 60 * 1000;
+/** A turn nobody answered counts as waiting for at most this long in the day's metrics (sessions hide after it). */
+const OPEN_WAIT_CAP_MS = 60 * 60 * 1000;
 /** Upper bound for a text question's wait (the background Stop hook's PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS). */
 const TEXT_QUESTION_MAX_MS = 60 * 60 * 1000;
 const MAX_CLIENTS = 8;
@@ -193,7 +200,7 @@ function livePage() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="pixel-factory-bridge" content="1">
-<title>Pixel Factory · Live</title>
+<title>Fábrica Pixel</title>
 <style>html,body{margin:0;background:#15171b}</style>
 </head>
 <body>
@@ -222,7 +229,7 @@ function standalonePage(events) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="${csp}">
-<title>Pixel Factory · Replay</title>
+<title>Fábrica Pixel · Replay</title>
 <style>html,body{margin:0;background:#15171b}</style>
 </head>
 <body>
@@ -332,6 +339,31 @@ function ticketFromTitle(title) {
   return m ? m[1] : "";
 }
 const PR_URL_RE = /^https:\/\/[a-z0-9.-]+\/[\w.-]+\/[\w.-]+\/pull\/\d{1,9}$/i;
+const CI_FAIL = new Set(["FAILURE", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"]);
+const CI_PENDING = new Set(["PENDING", "EXPECTED", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED"]);
+/**
+ * `gh pr view --json state,isDraft,reviewDecision,statusCheckRollup` → {state, ci, review}, each from a fixed set.
+ * A cancelled check (usually superseded by a newer run) counts neither as a failure nor as pending.
+ */
+function summarizePr(pr) {
+  const st = String(pr.state || "").toUpperCase();
+  const state = st === "MERGED" ? "merged" : st === "CLOSED" ? "closed" : pr.isDraft ? "draft" : "open";
+  const checks = Array.isArray(pr.statusCheckRollup) ? pr.statusCheckRollup : [];
+  let fail = false;
+  let pending = false;
+  for (const c of checks) {
+    if (!c || typeof c !== "object") continue;
+    const conclusion = String(c.conclusion || "").toUpperCase();
+    const status = String(c.status || "").toUpperCase();
+    const ctxState = String(c.state || "").toUpperCase();
+    if (CI_FAIL.has(conclusion) || CI_FAIL.has(ctxState)) fail = true;
+    else if ((status && status !== "COMPLETED") || CI_PENDING.has(ctxState)) pending = true;
+  }
+  const ci = !checks.length ? "none" : fail ? "fail" : pending ? "pending" : "pass";
+  const rd = String(pr.reviewDecision || "").toUpperCase();
+  const review = rd === "APPROVED" ? "approved" : rd === "CHANGES_REQUESTED" ? "changes" : rd === "REVIEW_REQUIRED" ? "required" : "";
+  return { state, ci, review };
+}
 /** Prefixes the ticket to a display name unless it already starts with it. */
 function withTicket(name, ticket) {
   const n = String(name || "");
@@ -505,47 +537,47 @@ function describeTool(name, input, cwd) {
   const r = (task, detail, state) => ({ task, detail: clip(detail || "", 160), toolLabel, state: state || "working" });
   switch (name) {
     case "Read":
-      return r("Inspeccionando planos", relPath(i.file_path, cwd));
+      return r("Leyendo", relPath(i.file_path, cwd));
     case "Edit":
     case "MultiEdit":
-      return r("Soldando cambios", relPath(i.file_path, cwd));
+      return r("Editando", relPath(i.file_path, cwd));
     case "Write":
-      return r("Fabricando pieza nueva", relPath(i.file_path, cwd));
+      return r("Creando archivo", relPath(i.file_path, cwd));
     case "NotebookEdit":
-      return r("Ajustando cuaderno", relPath(i.notebook_path, cwd));
+      return r("Editando notebook", relPath(i.notebook_path, cwd));
     case "Bash":
-      return r("Operando maquinaria", i.description ? oneLine(i.description) : redact(oneLine(clip(i.command, 400))));
+      return r("Ejecutando", i.description ? oneLine(i.description) : redact(oneLine(clip(i.command, 400))));
     case "Grep":
-      return r("Buscando piezas en el almacén", `${clip(i.pattern, 80)}${i.path ? " · " + relPath(i.path, cwd) : ""}`);
+      return r("Buscando en el código", `${clip(i.pattern, 80)}${i.path ? " · " + relPath(i.path, cwd) : ""}`);
     case "Glob":
-      return r("Localizando piezas", clip(i.pattern, 120));
+      return r("Buscando archivos", clip(i.pattern, 120));
     case "WebFetch":
-      return r("Consultando proveedor externo", hostOf(i.url));
+      return r("Leyendo web", hostOf(i.url));
     case "WebSearch":
-      return r("Investigando catálogo externo", clip(i.query, 120));
+      return r("Buscando en la web", clip(i.query, 120));
     case "Agent":
     case "Task":
-      return r("Delegando lote a un subagente", `${i.subagent_type || "general"} · ${clip(i.description, 80)}`);
+      return r("Delegando a un subagente", `${i.subagent_type || "general"} · ${clip(i.description, 80)}`);
     case "Skill":
-      return r("Consultando manual de procedimiento", clip(i.skill, 80));
+      return r("Usando skill", clip(i.skill, 80));
     case "TodoWrite":
     case "TaskCreate":
     case "TaskUpdate":
     case "TaskList":
     case "TaskGet":
-      return r("Actualizando hoja de producción", "");
+      return r("Actualizando tareas", "");
     case "ToolSearch":
-      return r("Buscando herramientas en el almacén", clip(i.query, 80));
+      return r("Buscando herramientas", clip(i.query, 80));
     case "AskUserQuestion": {
       const q = Array.isArray(i.questions) && i.questions[0] ? i.questions[0].question : "";
-      return r("Consultando al jefe de planta", oneLine(q), "approval_needed");
+      return r("Te pregunta", oneLine(q), "approval_needed");
     }
     case "ExitPlanMode":
-      return r("Presentando plano para aprobación", "", "approval_needed");
+      return r("Plan para aprobar", "", "approval_needed");
     default:
       if (name.startsWith("mcp__")) {
         const parts = name.split("__");
-        return r("Operando equipo externo", `${parts[1] || ""} · ${parts.slice(2).join("__")}`);
+        return r("Usando MCP", `${parts[1] || ""} · ${parts.slice(2).join("__")}`);
       }
       return r(`Usando ${clip(name, 40)}`, "");
   }
@@ -597,7 +629,16 @@ function createFactory(o, token) {
     rate: new Map(),
     aliases: loadAliases(o.demo),
     seq: 0,
+    /** The log line being processed sets the clock (ms); outside the tailer it is wall time. */
+    clock: null,
   };
+  F.now = () => (Number.isFinite(F.clock) ? F.clock : Date.now());
+  // A method, not a field write: the tailer works on a shallow copy of F.
+  F.setClock = (t) => {
+    F.clock = t;
+  };
+  /** Set by main(): closes the session's open wait in the day's metrics when the user marks it done. */
+  F.onDismiss = () => {};
   F.saveAliases = () => {
     if (o.demo) return;
     while (F.aliases.size > MAX_ALIASES) F.aliases.delete(F.aliases.keys().next().value);
@@ -633,6 +674,25 @@ function createFactory(o, token) {
       const ticket = fields.ticket !== undefined ? fields.ticket : a.ticket;
       const base = F.aliases.has(id) ? F.aliases.get(id) : a.baseName != null ? a.baseName : a.name;
       fields = { ...fields, name: withTicket(base, ticket) };
+    }
+    if (fields.state) {
+      // How long, and for what, the station has been waiting for the user: it orders the TE TOCA lane and feeds the
+      // day's metrics. F.now() is the log line's time while the tailer reads, so history keeps its real dates.
+      const waiting = fields.state === "approval_needed" || fields.state === "awaiting";
+      const wasWaiting = a.state === "approval_needed" || a.state === "awaiting";
+      if (!waiting) {
+        if (a.waitingSince || a.waitKind) fields = { ...fields, waitingSince: 0, waitKind: "" };
+      } else {
+        const ap = fields.approval || a.approval;
+        const kind =
+          fields.waitKind ||
+          (fields.state === "awaiting"
+            ? "reply"
+            : ap && (ap.kind === "question" || ap.kind === "text_question")
+              ? "question"
+              : "permission");
+        fields = { ...fields, waitKind: kind, waitingSince: wasWaiting && a.waitingSince ? a.waitingSince : F.now() };
+      }
     }
     // Package fields describe a one-off movement on the belt, not the operator's state.
     const { toAgentId, packageLabel, packageRoute, ...persist } = fields;
@@ -744,6 +804,204 @@ function createFactory(o, token) {
 
 /* ------------------------------------------------------------------ tailer */
 
+/* ------------------------------------------------------------- day ledger */
+
+const LEDGER_CHUNK = 1024 * 1024;
+function startOfDay(t) {
+  const d = new Date(t);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+/** Total length of the union of [start, end] intervals (ms). */
+function unionMs(list) {
+  const iv = list.filter((x) => x.end > x.start).sort((a, b) => a.start - b.start);
+  let total = 0;
+  let cs = -1;
+  let ce = -1;
+  for (const x of iv) {
+    if (x.start > ce) {
+      if (ce > cs) total += ce - cs;
+      cs = x.start;
+      ce = x.end;
+    } else if (x.end > ce) ce = x.end;
+  }
+  if (ce > cs) total += ce - cs;
+  return total;
+}
+function quantile(sorted, q) {
+  return sorted.length ? sorted[Math.floor(q * (sorted.length - 1))] : 0;
+}
+/**
+ * Today's totals from every main session log written today, visible in the factory or not: how long the agents worked
+ * (a prompt until the end of that turn) and how long they waited for the user (the end of a turn until the next
+ * prompt). Reads each file once, then only what was appended; lines from before midnight are not even parsed.
+ * Only totals leave this module (GET /stats): no text, names or ids.
+ */
+function createDayLedger(o) {
+  const files = new Map();
+  const dismissed = new Map();
+  let dayStart = startOfDay(Date.now());
+  let dayIso = new Date(dayStart).toISOString();
+  let busy = false;
+  const newState = () => ({ offset: 0, rest: Buffer.alloc(0), waitStart: 0, turnStart: 0, lastTs: 0, waits: [], work: [], turns: 0, prs: new Set() });
+  function onLine(st, line) {
+    if (line.length > MAX_LINE) return;
+    // ISO strings sort by time: skip lines whose every timestamp is before midnight without parsing them.
+    let newest = "";
+    for (const m of line.matchAll(/"timestamp":"([0-9T:.\-Z]{20,30})"/g)) if (m[1] > newest) newest = m[1];
+    if (!newest || newest < dayIso) return;
+    const parsed = safeJsonParse(line);
+    const obj = parsed.ok ? parsed.value : null;
+    if (!obj || typeof obj !== "object" || obj.isSidechain) return;
+    const ts = Date.parse(obj.timestamp);
+    if (!Number.isFinite(ts) || ts < dayStart) return;
+    st.lastTs = Math.max(st.lastTs, ts);
+    if (obj.type === "pr-link" && typeof obj.prUrl === "string") {
+      st.prs.add(obj.prUrl);
+      return;
+    }
+    const msg = obj.message;
+    if (!msg || typeof msg !== "object") return;
+    if (obj.type === "user") {
+      if (obj.isMeta || obj.isCompactSummary || (obj.origin && obj.origin.kind && obj.origin.kind !== "human")) return;
+      const c = msg.content;
+      if (Array.isArray(c) && c.some((b) => b && b.type === "tool_result")) return;
+      if (!isHumanText(contentText(c))) return;
+      if (st.waitStart) {
+        // A wait the user marked done ended there; the next prompt is new work, not a late reply.
+        const dis = dismissed.get(st.sessionId);
+        if (dis && dis >= st.waitStart && dis <= ts) st.waits.push({ start: st.waitStart, end: dis, answered: false });
+        else st.waits.push({ start: st.waitStart, end: ts, answered: true });
+      }
+      st.waitStart = 0;
+      st.turns += 1;
+      if (!st.turnStart) st.turnStart = ts;
+    } else if (obj.type === "assistant" && msg.stop_reason === "end_turn" && Array.isArray(msg.content) && msg.content.some((b) => b && b.type === "text")) {
+      if (st.turnStart) st.work.push({ start: st.turnStart, end: ts });
+      st.turnStart = 0;
+      if (!st.waitStart) st.waitStart = ts;
+    }
+  }
+  async function readNew(fp, st, size) {
+    const fh = await fsp.open(fp, "r");
+    try {
+      while (st.offset < size) {
+        const len = Math.min(LEDGER_CHUNK, size - st.offset);
+        const buf = Buffer.alloc(len);
+        const { bytesRead } = await fh.read(buf, 0, len, st.offset);
+        if (!bytesRead) break;
+        st.offset += bytesRead;
+        let data = st.rest.length ? Buffer.concat([st.rest, buf.subarray(0, bytesRead)]) : buf.subarray(0, bytesRead);
+        let from = 0;
+        for (let nl = data.indexOf(10); nl >= 0; nl = data.indexOf(10, from)) {
+          if (nl > from) onLine(st, data.toString("utf8", from, nl));
+          from = nl + 1;
+        }
+        st.rest = Buffer.from(data.subarray(from));
+        if (st.rest.length > MAX_LINE) st.rest = Buffer.alloc(0);
+        data = null;
+        await new Promise((r) => setImmediate(r));
+      }
+    } finally {
+      await fh.close();
+    }
+  }
+  async function scan() {
+    if (busy) return;
+    busy = true;
+    try {
+      const now = Date.now();
+      if (startOfDay(now) !== dayStart) {
+        files.clear();
+        dismissed.clear();
+        dayStart = startOfDay(now);
+        dayIso = new Date(dayStart).toISOString();
+      }
+      let dirs;
+      try {
+        dirs = await fsp.readdir(o.projectsDir, { withFileTypes: true });
+      } catch (err) {
+        if (err.code !== "ENOENT") console.warn(`[pixel-factory] métricas: no se puede leer ${o.projectsDir}: ${err.code || err.message}`);
+        return;
+      }
+      for (const d of dirs) {
+        if (!d.isDirectory()) continue;
+        if (o.project && !d.name.toLowerCase().includes(o.project.toLowerCase())) continue;
+        const pdir = path.join(o.projectsDir, d.name);
+        let entries;
+        try {
+          entries = await fsp.readdir(pdir, { withFileTypes: true });
+        } catch {
+          continue; // a project folder removed mid-scan: nothing to count there
+        }
+        for (const e of entries) {
+          if (!e.isFile() || !e.name.endsWith(".jsonl") || !SESSION_RE.test(e.name.slice(0, -6))) continue;
+          const fp = path.join(pdir, e.name);
+          const fst = await statSafe(fp);
+          if (!fst || fst.mtimeMs < dayStart) continue;
+          let st = files.get(fp);
+          if (!st || fst.size < st.offset) {
+            st = { ...newState(), sessionId: e.name.slice(0, -6) };
+            files.set(fp, st);
+          }
+          if (fst.size > st.offset) await readNew(fp, st, fst.size);
+        }
+      }
+    } finally {
+      busy = false;
+    }
+  }
+  function stats(now = Date.now()) {
+    const day = (x) => ({ start: Math.max(dayStart, x.start), end: Math.min(now, x.end) });
+    let agentMs = 0;
+    let sessions = 0;
+    let turns = 0;
+    let dismissedN = 0;
+    const prs = new Set();
+    const waits = [];
+    const replies = [];
+    for (const st of files.values()) {
+      if (!st.turns && !st.work.length && !st.waitStart) continue;
+      sessions += 1;
+      turns += st.turns;
+      for (const u of st.prs) prs.add(u);
+      for (const w of st.work) agentMs += Math.max(0, day(w).end - day(w).start);
+      if (st.turnStart) agentMs += Math.max(0, Math.min(now, st.lastTs) - st.turnStart);
+      for (const w of st.waits) {
+        if (w.answered) replies.push(w.end - w.start);
+        else dismissedN += 1;
+        waits.push(day({ start: w.start, end: Math.min(w.end, w.start + OPEN_WAIT_CAP_MS) }));
+      }
+      if (st.waitStart) {
+        const dis = dismissed.get(st.sessionId);
+        let end = Math.min(now, st.waitStart + OPEN_WAIT_CAP_MS);
+        if (dis && dis >= st.waitStart) {
+          end = Math.min(end, dis);
+          dismissedN += 1;
+        }
+        waits.push(day({ start: st.waitStart, end }));
+      }
+    }
+    replies.sort((a, b) => a - b);
+    return {
+      since: dayStart, agentMs, sessions, turns, prs: prs.size, waitedMs: unionMs(waits),
+      responses: replies.length, medianMs: quantile(replies, 0.5), p75Ms: quantile(replies, 0.75), dismissed: dismissedN,
+    };
+  }
+  return {
+    scan,
+    stats,
+    dismiss(sessionId, ts) {
+      if (SESSION_RE.test(String(sessionId))) dismissed.set(sessionId, ts);
+    },
+    start() {
+      // The first pass can read a few hundred MB on a busy day: let the factory come up first.
+      setTimeout(() => scan().catch((err) => console.error("[pixel-factory] fallo calculando métricas:", err)), 2000).unref();
+      setInterval(() => scan().catch((err) => console.error("[pixel-factory] fallo calculando métricas:", err)), 60000).unref();
+    },
+  };
+}
+
 function createTailer(o, F) {
   const F0 = F;
   F = { ...F0, upsert: (id, fields, opts) => F0.upsert(id, fields, { ...opts, fromLog: true }) };
@@ -789,9 +1047,10 @@ function createTailer(o, F) {
     if (!(toolUseId && endBackground(f, toolUseId, status, ts, silent))) endBackground(f, tag("task-id"), status, ts, silent);
   }
   /**
-   * Main sessions move between zones with what they do: editing → assembly, tests/lint/reviews → qa, reading or
-   * waiting for the user → planning. Edits and tests win over the reads around them for ZONE_WINDOW_MS, and the
-   * station only moves once the new zone has held for ZONE_HOLD_MS, so it does not bounce on every tool call.
+   * A main session's zone is what it is doing, and only picks the machine its station draws (the panel lays stations
+   * out by whether they need the user): editing → assembly, tests/lint/reviews → qa, reading or waiting → planning.
+   * Edits and tests win over the reads around them for ZONE_WINDOW_MS, and the machine only changes once the new zone
+   * has held for ZONE_HOLD_MS, so it does not flicker on every tool call.
    */
   function zoneVote(f, zone, ts) {
     if (f.kind !== "main" || !zone) return;
@@ -847,13 +1106,13 @@ function createTailer(o, F) {
   const prTickets = new Map();
   let ghQueue = Promise.resolve();
   let ghMissing = false;
-  /** `gh pr view <ref>` (one call at a time, 10 s each): {title, headRefName, url, number} or null. */
-  function ghPrView(ref, cwd) {
+  /** `gh pr view <ref> --json <fields>` (one call at a time, 10 s each): the parsed object or null. */
+  function ghPrView(ref, cwd, fields = "title,headRefName,url,number") {
     if (!o.gh || ghMissing) return Promise.resolve(null);
     const run = () =>
       new Promise((resolve) => {
-        const opts = { timeout: 10000, maxBuffer: 256 * 1024, ...(cwd ? { cwd } : {}) };
-        execFile("gh", ["pr", "view", String(ref), "--json", "title,headRefName,url,number"], opts, (err, stdout) => {
+        const opts = { timeout: 10000, maxBuffer: 2 * 1024 * 1024, ...(cwd ? { cwd } : {}) };
+        execFile("gh", ["pr", "view", String(ref), "--json", fields], opts, (err, stdout) => {
           if (err) {
             if (err.code === "ENOENT") ghMissing = true;
             else console.warn(`[pixel-factory] gh no pudo leer la PR ${ref}: ${oneLine(err.message).slice(0, 120)}`);
@@ -867,6 +1126,38 @@ function createTailer(o, F) {
     const p = ghQueue.then(run);
     ghQueue = p.then(() => undefined);
     return p;
+  }
+  /**
+   * State, CI and review of each visible session's latest PR, refreshed every PR_STATUS_MS through the same gh queue.
+   * Merged and closed PRs are final and are not asked again.
+   */
+  const prStatus = new Map();
+  function refreshPrStatus() {
+    if (!o.gh || ghMissing) return;
+    const now = Date.now();
+    for (const f of files.values()) {
+      if (f.kind !== "main" || !f.prs.length) continue;
+      const url = f.prs[f.prs.length - 1].url;
+      const cached = prStatus.get(url);
+      if (cached && (cached.inFlight || cached.final || now - cached.at < PR_STATUS_MS)) {
+        if (cached.status) applyPrStatus(f, url, cached.status);
+        continue;
+      }
+      prStatus.set(url, { ...(cached || {}), inFlight: true });
+      ghPrView(url, null, "state,isDraft,reviewDecision,statusCheckRollup").then((pr) => {
+        const status = pr ? summarizePr(pr) : null;
+        const prev = prStatus.get(url) || {};
+        prStatus.set(url, { at: Date.now(), status: status || prev.status || null, final: Boolean(status && (status.state === "merged" || status.state === "closed")) });
+        if (prStatus.size > 200) prStatus.delete(prStatus.keys().next().value);
+        if (status) for (const g of files.values()) if (g.kind === "main") applyPrStatus(g, url, status);
+      });
+    }
+  }
+  function applyPrStatus(f, url, status) {
+    const pr = f.prs.find((p) => p.url === url);
+    if (!pr || (pr.state === status.state && pr.ci === status.ci && pr.review === status.review)) return;
+    Object.assign(pr, status);
+    F.upsert(f.agentId, { prs: f.prs.map((p) => ({ ...p })) });
   }
   const prTicket = (pr) => (pr ? ticketFromBranch(pr.headRefName) || ticketFromTitle(pr.title) : "");
   /** Only for sessions whose branch never named a ticket: the ticket of their latest PR, cached per PR. */
@@ -906,13 +1197,25 @@ function createTailer(o, F) {
     const p = F.pendingFor(f.agentId);
     if (!p || p.kind !== "text_question" || f.lineTs < p.createdAt - 1000) return;
     F.writeDecision(p, "cancel", false);
-    F.log(f.agentId, "question", "La sesión siguió sin esperar la respuesta de la planta");
+    F.log(f.agentId, "question", "La sesión siguió sin esperar la respuesta del panel");
+  }
+  /** When the oldest tool call still waiting for its result started (0 when none). */
+  function oldestOpenTool(f) {
+    let t = 0;
+    for (const ts of f.openTools.values()) if (!t || ts < t) t = ts;
+    return t;
+  }
+  /** A tool call is still running (tests, a build): the station is working even if the log has been quiet. */
+  function toolRunning(f, now) {
+    const t = oldestOpenTool(f);
+    return Boolean(t) && now - t < TOOL_STALE_MS;
   }
   function humanPrompt(f, silent) {
     cancelTextQuestion(f, silent);
+    f.openTools.clear();
     F.upsert(
       f.agentId,
-      { state: "thinking", currentTask: f.kind === "main" ? "Leyendo tu mensaje" : "Leyendo el encargo", tool: "", toolDetail: "", message: "" },
+      { state: "thinking", currentTask: f.kind === "main" ? "Leyendo tu mensaje" : "Leyendo el encargo", tool: "", toolDetail: "", toolSince: 0, message: "" },
       { silent },
     );
   }
@@ -927,7 +1230,7 @@ function createTailer(o, F) {
     if (!silent && f.parentId && F.agents.has(f.parentId)) {
       F.upsert(f.agentId, { state: "handoff", toAgentId: f.parentId, currentTask: "Entregando resultado", packageLabel: "informe" });
     }
-    F.upsert(f.agentId, { state: "completed", currentTask: "Lote entregado", tool: "", toolDetail: "", xp: xpOf(f.agentId) + 10 }, { silent });
+    F.upsert(f.agentId, { state: "completed", currentTask: "Resultado entregado", tool: "", toolDetail: "", xp: xpOf(f.agentId) + 10 }, { silent });
   }
   function onToolUse(f, b, silent) {
     const name = String(b.name || "tool");
@@ -936,6 +1239,11 @@ function createTailer(o, F) {
     const fields = { state: d.state, currentTask: d.task, tool: d.toolLabel, toolDetail: d.detail, message: "", xp: xpOf(f.agentId) + 2 };
     cancelTextQuestion(f, silent);
     zoneVote(f, activityZone(name, input), f.lineTs);
+    if (typeof b.id === "string") {
+      f.openTools.set(b.id, f.lineTs);
+      if (f.openTools.size > 50) f.openTools.delete(f.openTools.keys().next().value);
+      fields.toolSince = oldestOpenTool(f);
+    }
     if (name === "Bash") {
       const desc = input.description ? `${oneLine(input.description)}\n` : "";
       F.log(f.agentId, "tool", `Bash: ${desc}$ ${clip(String(input.command || ""), 1200)}`, f.lineTs);
@@ -1011,6 +1319,7 @@ function createTailer(o, F) {
       return;
     }
     f.lineTs = tsOf(obj);
+    F.setClock(f.lineTs);
     if (f.kind === "main") {
       if (typeof obj.gitBranch === "string" && obj.gitBranch && obj.gitBranch !== f.branch) {
         f.branch = obj.gitBranch;
@@ -1051,6 +1360,7 @@ function createTailer(o, F) {
       for (const b of c) {
         if (!b || typeof b !== "object") continue;
         if (b.type === "tool_result") {
+          if (f.openTools.delete(b.tool_use_id)) F.upsert(f.agentId, { toolSince: oldestOpenTool(f) }, { silent: true });
           const task = f.taskByToolUse.get(b.tool_use_id);
           if (task) {
             const m = /#(\d+)/.exec(contentText(b.content));
@@ -1093,13 +1403,14 @@ function createTailer(o, F) {
         } else if ((b.type === "thinking" || b.type === "redacted_thinking") && !sawTool) {
           F.upsert(f.agentId, { state: "thinking", currentTask: "Pensando el siguiente paso", tool: "", toolDetail: "" }, { silent });
         } else if (b.type === "text" && msg.stop_reason === "end_turn") {
+          f.openTools.clear();
           if (f.kind === "sub") {
             F.upsert(f.agentId, { message: clip(oneLine(b.text), 140) }, { silent: true });
             finishSub(f, silent);
           } else {
             F.upsert(
               f.agentId,
-              { state: "awaiting", currentTask: "Esperando tu respuesta", tool: "", toolDetail: "", message: clip(oneLine(b.text), 140), xp: xpOf(f.agentId) + 10 },
+              { state: "awaiting", currentTask: "Esperando tu respuesta", tool: "", toolDetail: "", toolSince: 0, message: clip(oneLine(b.text), 140), xp: xpOf(f.agentId) + 10 },
               { silent },
             );
           }
@@ -1137,14 +1448,18 @@ function createTailer(o, F) {
     const text = data.subarray(from, lastNl).toString("utf8");
     f.partialBuf = Buffer.from(data.subarray(lastNl + 1));
     data = null;
-    for (const line of text.split("\n")) {
-      if (!line || line.length > MAX_LINE) continue;
-      const parsed = safeJsonParse(line);
-      if (!parsed.ok) {
-        f.badLines += 1;
-        continue;
+    try {
+      for (const line of text.split("\n")) {
+        if (!line || line.length > MAX_LINE) continue;
+        const parsed = safeJsonParse(line);
+        if (!parsed.ok) {
+          f.badLines += 1;
+          continue;
+        }
+        processLine(f, parsed.value, silent);
       }
-      processLine(f, parsed.value, silent);
+    } finally {
+      F.setClock(null);
     }
   }
   async function checkMeta(f, silent) {
@@ -1165,7 +1480,7 @@ function createTailer(o, F) {
     if (!st) return;
     Object.assign(f, {
       offset: st.size, partialBuf: Buffer.alloc(0), cwd: "", tasks: [], taskByToolUse: new Map(), taskById: new Map(), shipByToolUse: new Map(),
-      bg: new Map(), pendingBg: new Map(), killByToolUse: new Map(), lineTs: Date.now(), zoneVotes: [], zoneCand: null,
+      bg: new Map(), pendingBg: new Map(), killByToolUse: new Map(), openTools: new Map(), lineTs: Date.now(), zoneVotes: [], zoneCand: null,
       branch: "", branchTicket: "", ticket: "", prs: [], titlePrTried: "",
       finishedEmitted: false, badLines: 0, mtimeMs: st.mtimeMs, metaMtime: 0, title: "", titleFromName: false,
     });
@@ -1191,7 +1506,7 @@ function createTailer(o, F) {
     const m = F.meta.get(f.agentId);
     if (m) m.lastActivity = st.mtimeMs;
     const a = F.agents.get(f.agentId);
-    if (a && Date.now() - st.mtimeMs > IDLE_MS && a.state !== "approval_needed" && a.state !== "awaiting") {
+    if (a && Date.now() - st.mtimeMs > IDLE_MS && a.state !== "approval_needed" && a.state !== "awaiting" && !toolRunning(f, Date.now())) {
       F.upsert(f.agentId, { state: "idle", currentTask: "En espera", tool: "", toolDetail: "" }, { silent: true });
       if (m) m.lastActivity = st.mtimeMs;
     }
@@ -1200,7 +1515,7 @@ function createTailer(o, F) {
     if (!initial && f.kind === "sub" && F.agents.has(f.parentId) && !f.finishedEmitted) {
       F.emitFull(f.agentId);
       const sub = F.agents.get(f.agentId);
-      F.upsert(f.parentId, { state: "handoff", toAgentId: f.agentId, currentTask: `Delegando lote: ${clip(sub.name, 40)}`, packageLabel: clip(sub.name, 24) });
+      F.upsert(f.parentId, { state: "handoff", toAgentId: f.agentId, currentTask: `Delegando: ${clip(sub.name, 40)}`, packageLabel: clip(sub.name, 24) });
     } else {
       F.emitFull(f.agentId);
     }
@@ -1312,6 +1627,7 @@ function createTailer(o, F) {
   }
   function sweep() {
     const now = Date.now();
+    const fileOf = new Map([...files.values()].map((f) => [f.agentId, f]));
     for (const [id, a] of [...F.agents]) {
       const m = F.meta.get(id);
       if (!m) continue;
@@ -1321,7 +1637,8 @@ function createTailer(o, F) {
         continue;
       }
       const quiet = now - m.lastActivity;
-      if (["thinking", "working", "handoff", "completed"].includes(a.state) && quiet > IDLE_MS) {
+      const fl = fileOf.get(id);
+      if (["thinking", "working", "handoff", "completed"].includes(a.state) && quiet > IDLE_MS && !(fl && toolRunning(fl, now))) {
         if (!(m.kind === "sub" && m.finished)) F.upsert(id, { state: "idle", currentTask: "En espera", tool: "", toolDetail: "" });
       } else if (a.state === "approval_needed" && !F.pendingFor(id) && quiet > 10 * 60e3) {
         F.upsert(id, { state: "idle", currentTask: "En espera", tool: "", toolDetail: "" });
@@ -1352,6 +1669,8 @@ function createTailer(o, F) {
         const now = Date.now();
         for (const f of files.values()) settleZone(f, now, false, false);
       }, 5000).unref();
+      refreshPrStatus();
+      setInterval(refreshPrStatus, 30000).unref();
     },
     cwdFor(sessionId) {
       for (const f of files.values()) if (f.kind === "main" && f.sessionId === sessionId) return f.cwd;
@@ -1460,7 +1779,7 @@ function startDemo(F) {
 
 /* ------------------------------------------------------------------ server */
 
-function startServer(o, F, tailer, token) {
+function startServer(o, F, tailer, token, ledger) {
   const allowedHosts = new Set([`localhost:${o.port}`, `127.0.0.1:${o.port}`]);
   const allowedOrigins = new Set([`http://localhost:${o.port}`, `http://127.0.0.1:${o.port}`]);
   const BASE = {
@@ -1531,8 +1850,8 @@ function startServer(o, F, tailer, token) {
 
   function handleCommand(body) {
     const kind = body.kind;
-    if (!["command", "approve", "deny", "stop", "answer", "reply", "rename"].includes(kind)) {
-      throw new HttpError(400, "kind debe ser command, approve, deny, stop, answer, reply o rename");
+    if (!["command", "approve", "deny", "stop", "answer", "reply", "rename", "dismiss"].includes(kind)) {
+      throw new HttpError(400, "kind debe ser command, approve, deny, stop, answer, reply, rename o dismiss");
     }
     const agentId = clip(body.agentId, 80);
     const a = F.agents.get(agentId);
@@ -1549,6 +1868,15 @@ function startServer(o, F, tailer, token) {
       F.upsert(agentId, { name: a.baseName || a.name || agentId });
       return { ok: true, message: name ? `Ahora se llama «${name}» en la fábrica` : "Nombre original restaurado" };
     }
+    if (kind === "dismiss") {
+      // «Done» for a finished reply the user has read: it leaves TE TOCA until the session does something new.
+      // Approvals and questions still need an answer, so they cannot be dismissed.
+      if (a.state !== "awaiting" || a.approval || F.pendingFor(agentId)) throw new HttpError(409, "Solo se marca como hecha una sesión que espera tras terminar su turno");
+      F.upsert(agentId, { state: "idle", currentTask: "Revisada", tool: "", toolDetail: "", message: "" });
+      const m = F.meta.get(agentId);
+      if (m && m.kind === "main") F.onDismiss(m.sessionId, Date.now());
+      return { ok: true, message: "Marcada como hecha" };
+    }
     if ((kind === "command" || kind === "reply") && (!text || text.length > 2000)) throw new HttpError(400, "El texto debe tener entre 1 y 2000 caracteres");
     const m = F.meta.get(agentId);
     if (o.demo || !m) {
@@ -1562,11 +1890,11 @@ function startServer(o, F, tailer, token) {
         F.upsert(agentId, { state: "thinking", currentTask: "Respuesta recibida (demo)", message: clip(Object.values(ans).join(" · "), 140) });
       } else if (kind === "approve" || kind === "deny") {
         if (!a.approval) throw new HttpError(409, "No hay una aprobación pendiente");
-        F.upsert(agentId, { state: "working", currentTask: kind === "approve" ? "Lote aprobado desde la planta (demo)" : "Lote denegado (demo)" });
+        F.upsert(agentId, { state: "working", currentTask: kind === "approve" ? "Aprobado desde el panel (demo)" : "Denegado (demo)" });
       } else if (kind === "stop") {
-        F.upsert(agentId, { state: "idle", currentTask: "Línea detenida (demo)", tool: "", toolDetail: "" });
+        F.upsert(agentId, { state: "idle", currentTask: "Detenida (demo)", tool: "", toolDetail: "" });
       } else {
-        F.log(agentId, "order", `Orden desde la planta: ${text}`);
+        F.log(agentId, "order", `Orden desde el panel: ${text}`);
         F.upsert(agentId, { message: `Orden recibida (demo): ${clip(text, 100)}`, packageRoute: "in", packageLabel: "orden" });
       }
       return { ok: true, message: "Modo demo: orden simulada" };
@@ -1582,7 +1910,7 @@ function startServer(o, F, tailer, token) {
       const answers = normalizeAnswers(p.questions, body.answers);
       F.log(agentId, "order", `Tu respuesta: ${Object.entries(answers).map(([q, v]) => `${clip(q, 60)} → ${v}`).join(" · ")}`);
       F.writeDecision(p, "answer", false, JSON.stringify(answers));
-      F.upsert(agentId, { state: "thinking", currentTask: "Respuesta enviada desde la planta", tool: "", toolDetail: "", message: "" });
+      F.upsert(agentId, { state: "thinking", currentTask: "Respuesta enviada desde el panel", tool: "", toolDetail: "", message: "" });
       return { ok: true, message: "Respuesta enviada: la sesión continúa" };
     }
     if (kind === "reply") {
@@ -1590,7 +1918,7 @@ function startServer(o, F, tailer, token) {
       const p = F.pending.get(rid);
       if (!p || p.agentId !== agentId || p.kind !== "text_question") {
         // The session moved on (or the wait ended) after the card was drawn: drop the stale card.
-        if (a.approval && a.approval.requestId === rid) F.upsert(agentId, { state: "awaiting", currentTask: "Esperando tu respuesta en la terminal" });
+        if (a.approval && a.approval.requestId === rid) F.upsert(agentId, { state: "awaiting", waitKind: "question", currentTask: "Esperando tu respuesta en la terminal" });
         throw new HttpError(410, "La sesión ya no espera esta respuesta: escríbela en la terminal o envíala como orden");
       }
       if (Date.now() > p.expiresAt) {
@@ -1600,7 +1928,7 @@ function startServer(o, F, tailer, token) {
       if (String(body.inputHash || "") !== p.inputHash) throw new HttpError(409, "La pregunta cambió: vuelve a leerla");
       F.writeDecision(p, "reply", false, text);
       F.log(agentId, "order", `Tu respuesta: ${text}`);
-      F.upsert(agentId, { state: "thinking", currentTask: "Respuesta enviada desde la planta", tool: "", toolDetail: "", message: "" });
+      F.upsert(agentId, { state: "thinking", currentTask: "Respuesta enviada desde el panel", tool: "", toolDetail: "", message: "" });
       return { ok: true, message: "Respuesta enviada: la sesión continúa" };
     }
     if (kind === "approve" || kind === "deny") {
@@ -1615,7 +1943,7 @@ function startServer(o, F, tailer, token) {
       if (String(body.inputHash || "") !== p.inputHash) throw new HttpError(409, "La petición cambió: revisa la entrada antes de decidir");
       if (kind === "approve" && p.truncated) throw new HttpError(422, "Entrada truncada: apruébala en la terminal");
       F.writeDecision(p, kind === "approve" ? "allow" : "deny", false);
-      F.upsert(agentId, { state: "working", currentTask: kind === "approve" ? "Lote aprobado desde la planta" : "Lote denegado desde la planta", message: "" });
+      F.upsert(agentId, { state: "working", currentTask: kind === "approve" ? "Aprobado desde el panel" : "Denegado desde el panel", message: "" });
       return { ok: true, message: kind === "approve" ? "Aprobado: la sesión continúa" : "Denegado: la sesión recibe el motivo" };
     }
     if (!rateOk(m.sessionId)) throw new HttpError(429, `Máximo ${ORDERS_PER_MINUTE} órdenes por minuto y sesión`);
@@ -1624,14 +1952,14 @@ function startServer(o, F, tailer, token) {
       if (p && Date.now() <= p.expiresAt) {
         // The waiting permission request carries the interrupt; queueing a stop as well would deny the next turn's first tool.
         F.writeDecision(p, "deny", true);
-        F.upsert(agentId, { state: "idle", currentTask: "Línea detenida desde la planta", tool: "", toolDetail: "", message: "" });
-        return { ok: true, message: "Línea detenida: la sesión se interrumpe" };
+        F.upsert(agentId, { state: "idle", currentTask: "Detenida desde el panel", tool: "", toolDetail: "", message: "" });
+        return { ok: true, message: "Sesión detenida: se interrumpe" };
       }
     }
     const redirected = m.kind === "sub" && m.finished;
     const target = m.kind === "sub" && !m.finished ? m.subId : "main";
     F.appendInbox(m.sessionId, { id: crypto.randomUUID(), ts: Date.now(), kind, text: kind === "stop" ? "" : text, target, targetName: a.name });
-    F.log(agentId, "order", kind === "stop" ? "DETENER LÍNEA en cola" : `Orden desde la planta (en cola): ${text}`);
+    F.log(agentId, "order", kind === "stop" ? "DETENER en cola" : `Orden desde el panel (en cola): ${text}`);
     F.upsert(
       agentId,
       kind === "stop" ? { message: "Orden DETENER LÍNEA en cola" } : { message: `Orden en cola: ${clip(text, 100)}`, packageRoute: "in", packageLabel: "orden" },
@@ -1687,10 +2015,10 @@ function startServer(o, F, tailer, token) {
         F.pending.set(requestId, p);
         F.upsert(agentId, {
           state: "approval_needed", currentTask: "Pregunta en el chat", tool: "", toolDetail: "",
-          message: "Pregunta pendiente: responde en la planta o en la terminal",
+          message: "Pregunta pendiente: responde en el panel o en la terminal",
           approval: { requestId, kind: "text_question", tool: "", text, options, input: "", truncated: false, inputHash, expiresAt: p.expiresAt },
         });
-        F.log(agentId, "question", options.length ? `Pregunta con ${options.length} opciones: responde en la planta` : "Pregunta pendiente: responde en la planta");
+        F.log(agentId, "question", options.length ? `Pregunta con ${options.length} opciones: responde en el panel` : "Pregunta pendiente: responde en el panel");
         return { ok: true, requestId, watchers };
       }
       if (ev === "question_request") {
@@ -1704,7 +2032,7 @@ function startServer(o, F, tailer, token) {
         const first = questions[0];
         F.upsert(agentId, {
           state: "approval_needed", currentTask: `Pregunta: ${clip(first.header || first.question, 70)}`, tool: "AskUserQuestion",
-          toolDetail: clip(first.question, 160), message: "Pregunta pendiente: responde en la planta o en la terminal",
+          toolDetail: clip(first.question, 160), message: "Pregunta pendiente: responde en el panel o en la terminal",
           approval: { requestId, kind: "question", tool: "AskUserQuestion", questions, input: "", truncated: false, inputHash, expiresAt: p.expiresAt },
         });
         return { ok: true, requestId, watchers };
@@ -1722,7 +2050,7 @@ function startServer(o, F, tailer, token) {
       const d = describeTool(toolName, parsed.ok ? parsed.value : {}, tailer.cwdFor(sessionId));
       F.upsert(agentId, {
         state: "approval_needed", currentTask: `Esperando aprobación: ${d.task}`, tool: d.toolLabel, toolDetail: d.detail,
-        message: "Permiso pendiente: decide en la planta o en la terminal",
+        message: "Permiso pendiente: decide en el panel o en la terminal",
         approval: { requestId, kind: "permission", tool: toolName, input: inputText, truncated: p.truncated, inputHash: p.inputHash, expiresAt: p.expiresAt },
       });
       return { ok: true, requestId, watchers };
@@ -1736,9 +2064,9 @@ function startServer(o, F, tailer, token) {
           const what = p.kind === "question" || p.kind === "text_question" ? "la pregunta se responde" : "el permiso se decide";
           // A text question has no terminal dialog: once the hook stops waiting, the turn is over and it is the user's turn.
           if (p.kind === "text_question") {
-            F.upsert(p.agentId, { state: "awaiting", currentTask: "Esperando tu respuesta en la terminal", message: `Sin respuesta en la planta: ${what} en la terminal` });
+            F.upsert(p.agentId, { state: "awaiting", waitKind: "question", currentTask: "Esperando tu respuesta en la terminal", message: `Sin respuesta en el panel: ${what} en la terminal` });
           } else {
-            F.upsert(p.agentId, { approval: { ...a.approval, expired: true }, message: `Sin respuesta en la planta: ${what} en la terminal` });
+            F.upsert(p.agentId, { approval: { ...a.approval, expired: true }, message: `Sin respuesta en el panel: ${what} en la terminal` });
           }
         }
       }
@@ -1785,6 +2113,11 @@ function startServer(o, F, tailer, token) {
       const ring = F.transcript.get(agentId) || [];
       const entries = Number.isFinite(after) && after > 0 ? ring.filter((e) => e.seq > after) : ring;
       return json(res, 200, { entries, last: F.tseq }, { "Cache-Control": "no-store" });
+    }
+    if (route === "GET /stats") {
+      // Totals only. Like /transcript it stays out of the SSE stream, the snapshot and --export.
+      if (!ledger) return json(res, 200, { available: false }, { "Cache-Control": "no-store" });
+      return json(res, 200, { available: true, ...ledger.stats() }, { "Cache-Control": "no-store" });
     }
     if (route === "GET /skills") {
       const agentId = clip(url.searchParams.get("agentId"), 80);
@@ -1899,7 +2232,9 @@ async function main() {
   const token = crypto.randomBytes(32).toString("base64url");
   const F = createFactory(o, token);
   const tailer = o.demo ? null : createTailer(o, F);
-  const server = startServer(o, F, tailer, token);
+  const ledger = o.demo ? null : createDayLedger(o);
+  if (ledger) F.onDismiss = (sessionId, ts) => ledger.dismiss(sessionId, ts);
+  const server = startServer(o, F, tailer, token, ledger);
 
   await new Promise((resolve, reject) => {
     server.once("error", (err) => {
@@ -1943,7 +2278,10 @@ async function main() {
   }, 30000).unref();
 
   if (o.demo) startDemo(F);
-  else await tailer.start();
+  else {
+    await tailer.start();
+    ledger.start();
+  }
 
   const hooksReady = hooksInstalled();
   console.log(`

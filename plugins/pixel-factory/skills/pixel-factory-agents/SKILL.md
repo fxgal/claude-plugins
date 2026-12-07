@@ -1,6 +1,6 @@
 ---
 name: pixel-factory-agents
-description: Visualiza agentes (sesión principal, subagentes, planner/builder/reviewer) como una fábrica pixel art con cintas transportadoras, paquetes en cada handoff, log de cada sesión y panel de control. En Claude Web/Desktop genera un artifact de React a partir de una plantilla fija inyectando solo los eventos JSON; en Claude Code levanta un bridge local que lee los logs en vivo y permite enviar órdenes, aprobar permisos, responder preguntas y detener la línea desde el navegador. Úsala ante «fábrica pixel», «pixel factory», «visualiza los agentes», «muéstrame qué hacen mis subagentes», «dashboard de agentes en pixel art» o «replay de la sesión como fábrica».
+description: Bandeja de trabajo para tus sesiones de Claude Code con piel de fábrica pixel art. Ordena sesiones y subagentes por si te necesitan (TE TOCA, EN PRODUCCIÓN, EN PAUSA), con el tiempo que llevan esperando, el estado de CI y review de su PR, métricas del día, atajos de teclado, avisos de escritorio y el log de cada sesión. En Claude Web/Desktop genera un artifact de React a partir de una plantilla fija inyectando solo los eventos JSON; en Claude Code levanta un bridge local que lee los logs en vivo y permite enviar órdenes, aprobar permisos, responder preguntas y detener la línea desde el navegador. Úsala ante «fábrica pixel», «pixel factory», «visualiza los agentes», «muéstrame qué hacen mis subagentes», «dashboard de agentes en pixel art» o «replay de la sesión como fábrica».
 ---
 
 # Pixel Factory · agentes como una fábrica pixel art
@@ -55,12 +55,12 @@ Si eres un agente y te piden abrir la fábrica desde una sesión:
    mensaje suyo en el chat, con las mismas reglas y límites que ya tengas.
 
 Imprime una URL `http://localhost:4321/#t=<token>`: ábrela (el token va en el fragmento, no llega a ningún servidor y
-solo vale para esa ejecución). La página pasa a **LIVE** y muestra cada sesión de Claude Code de los últimos 60 min como
-un operador y cada subagente como un robot en su zona. Cada herramienta cambia el estado y la tarea; lanzar un
-subagente envía un paquete por la cinta.
+solo vale para esa ejecución). La página pasa a **LIVE** y muestra cada sesión de Claude Code de los últimos 60 min y
+cada subagente como una estación. Cada herramienta cambia el estado y la tarea; lanzar un subagente envía un paquete
+por la cinta.
 
 **Ticket y PRs:**
-- **Ticket:** el nombre de cada operador empieza por su ticket (`E-1234 · nombre`), y sus subagentes heredan el de la
+- **Ticket:** el nombre de cada sesión empieza por su ticket (`E-1234 · nombre`), y sus subagentes heredan el de la
   sesión. Se busca en este orden:
   1. la última rama de la sesión que nombre un ticket (`usuario/e-1234-…`, `E-1234`), aunque ahora esté en `main`;
   2. el título o la rama de su última PR (`[E-1234] fix: …`), consultados con `gh`;
@@ -69,17 +69,18 @@ subagente envía un paquete por la cinta.
 - **PRs:** cada PR que Claude Code enlaza a la sesión (entradas `pr-link` del log) aparece, con el ticket, como enlace
   en la cabecera del registro.
 
-**Zonas:**
-- **Sesiones:** se mueven según lo que hacen.
-  - **Línea de ensamblaje:** mientras editan (`Edit`, `Write`…) o construyen (commit, push, install, build, generate).
-  - **Control de calidad:** mientras corren tests, lint o typecheck, o una skill de review/QA.
-  - **Laboratorio:** cuando leen o esperan tu mensaje.
-  - En el último minuto, editar y probar pesan más que las lecturas de alrededor.
-  - La estación solo cambia de zona cuando la nueva actividad dura 30 s seguidos, así no baila con cada herramienta.
-- **Subagentes:** zona fija, según su tipo y su descripción:
-  - scout/plan/explore → laboratorio;
-  - review/judge/test/verif → QA;
-  - el resto → ensamblaje.
+**Carriles:** cada estación está en uno de tres carriles, según si te necesita.
+- **TE TOCA:** un permiso, una pregunta (de opciones o en texto) o un turno terminado que espera tu mensaje. Arriba van
+  los permisos y las preguntas; después, lo que más lleva esperando. Cada estación dice qué espera y desde cuándo
+  («pregunta · 12 min»). La pestaña del navegador lleva la cuenta: «(3) Fábrica Pixel».
+- **EN PRODUCCIÓN:** pensando, usando herramientas, delegando, o con procesos en segundo plano. Una herramienta larga
+  (tests, un build) sigue contando como trabajo aunque el log esté callado, hasta 30 min, y enseña su reloj
+  («Bash: Run tests · 3:40»).
+- **EN PAUSA:** sesiones paradas y subagentes terminados.
+
+**Zona (solo la máquina):** la zona ya no coloca la estación; elige la máquina que dibuja y el color de acento, según lo
+que hace. Las sesiones la cambian cuando la nueva actividad dura 30 s: editar o construir (ensamblaje), tests, lint o
+reviews (QA), leer o esperar (laboratorio). Los subagentes la fijan por su tipo.
 
 Opciones útiles:
 
@@ -91,22 +92,58 @@ Opciones útiles:
 | `--demo` | Reproduce `assets/example-events.json` en bucle, sin leer logs |
 | `--ttl-hours <n>` | Se apaga solo (por defecto 8 h) |
 | `--ticket-url <plantilla>` | Enlace de cada ticket, con `{id}` (p. ej. `https://linear.app/<workspace>/issue/{id}`). También vale la variable `PIXEL_FACTORY_TICKET_URL`, que se puede fijar en el `env` de `~/.claude/settings.json`. Sin ella, el ticket sale sin enlace |
-| `--no-gh` | No usa `gh` para buscar el ticket de una PR |
+| `--no-gh` | No usa `gh`: ni ticket de la PR ni su estado, CI y review |
 | `--export eventos.json --out fabrica.html [--include-text]` | HTML autónomo con los eventos dentro, sin red, para compartir o publicar como artifact HTML. Quita el campo `message` salvo `--include-text` y aborta si detecta algo con forma de secreto |
 
 Para parar: `Ctrl+C` (borra `~/.claude/pixel-factory/bridge.json` y las colas).
 
+Avanzado (pruebas): `PIXEL_FACTORY_IDLE_MS` cambia cuánto silencio en el log marca una sesión como parada (por
+defecto 2 min, mínimo 10 s).
+
 ### Disposición
 
-La fábrica ocupa la parte de arriba (hasta el 58 % del alto de la ventana; las zonas sin operadores se estrechan a una
-franja con su rótulo en vertical). Debajo, a todo el ancho, tres columnas (apiladas con menos de 900 px):
+Arriba, la **PLANTA** (hasta el 58 % del alto de la ventana; un carril vacío se estrecha a una franja con su rótulo en
+vertical) o la **TABLA** (`v` o el conmutador de la barra): una fila por sesión en el mismo orden que la cola, con
+carril, estado, «Ahora», tiempo esperando o de herramienta, PR con CI y review, y procesos en segundo plano. Con la
+tabla a la vista la planta deja de pintarse. Debajo, a todo el ancho, tres columnas (apiladas con menos de 900 px):
 
-1. **FACTORY XP y QUEST LOG**: nivel de la fábrica y lista de operadores.
-2. **REGISTRO DE SESIÓN** del operador seleccionado: cabecera (nombre ✎, zona, rol, nivel y «Ahora: …»), la tira
-   **SEGUNDO PLANO**, la tira **TAREAS** (solo si la sesión usa `TodoWrite`/`TaskCreate`) y el log de la sesión.
+1. **HOY y SESIONES / ACTIVIDAD**:
+   - **HOY:** cuántas sesiones te esperan ahora y desde cuándo la más antigua, y las métricas del día (ver abajo).
+   - **SESIONES:** la cola en el mismo orden. **ACTIVIDAD:** los últimos cambios de estado.
+2. **REGISTRO DE SESIÓN** de la sesión seleccionada: cabecera (nombre ✎, carril, estado, actividad, ticket, PR con CI y
+   review, «Ahora: …»), la tira **SEGUNDO PLANO**, la tira **TAREAS** (solo si la sesión usa `TodoWrite`/`TaskCreate`)
+   y el log de la sesión.
 3. **CONTROL LOCAL**: tarjetas de permiso, de pregunta y de pregunta en texto, los botones y el campo de órdenes.
 
-**Log de la sesión (solo LIVE):** el bridge guarda en memoria las últimas 400 entradas de cada operador, sacadas de su
+**Métricas del día (HOY, solo LIVE):** el bridge lee todos los logs de sesiones principales escritos hoy, se vean o no
+en la fábrica, y cuenta:
+- **Trabajo de agentes:** la suma de cada turno, de tu mensaje al final de la respuesta, y en cuántas sesiones.
+- **Te esperaron:** el tiempo con al menos una sesión esperando tu mensaje. Una espera sin respuesta cuenta como máximo
+  60 min (lo que la sesión sigue visible); HECHO la cierra.
+- **Respuestas:** cuántas veces respondiste, con la mediana y el p75 de lo que tardaste.
+- **Turnos, PRs enlazadas hoy y sesiones marcadas como HECHAS.**
+
+La primera pasada es asíncrona tras arrancar y después lee solo lo nuevo cada 60 s; a medianoche vuelve a empezar.
+
+**Atajos de teclado** (no actúan mientras escribes en un campo; `?` los muestra):
+
+| Tecla | Acción |
+|---|---|
+| `j` / `k` · `↓` / `↑` | Siguiente o anterior sesión de la cola |
+| `n` | Siguiente sesión que te espera |
+| `r` · `Enter` | Ir al campo de respuesta u orden |
+| `1`–`9` | Elegir esa opción de la pregunta pendiente (se envía con Enter o el botón) |
+| `e` | HECHO: saca de TE TOCA una respuesta que ya leíste |
+| `v` | Planta o tabla |
+| `Esc` | Salir del campo o cerrar la sesión |
+
+Aprobar un permiso no tiene atajo: siempre es un clic.
+
+**Avisos de escritorio:** el botón 🔔 AVISOS pide permiso al navegador y avisa cuando una sesión pasa a TE TOCA y no
+estás mirando la pestaña. El aviso lleva solo el nombre de la sesión y qué espera (permiso, pregunta o respuesta
+lista), nunca texto del chat. La preferencia se guarda en el navegador.
+
+**Log de la sesión (solo LIVE):** el bridge guarda en memoria las últimas 400 entradas de cada estación, sacadas de su
 log de Claude Code: tus prompts (`user`), el texto de Claude (`assistant`), cada herramienta con su detalle (el
 comando de Bash va redactado), los errores de herramientas, tus órdenes y respuestas desde el panel (`order`), los
 procesos en segundo plano (`bg`) y las preguntas detectadas (`question`). El pensamiento no se incluye. Todo pasa por
@@ -130,7 +167,7 @@ vivo hasta que llega su notificación de fin (o un `KillShell`/`TaskStop`, o 6 h
   puede usar; si la descripción viene recortada, se lee del `SKILL.md` o del comando en disco. Las skills reservadas a
   una línea escrita por el usuario (`ship`, `steward`…) salen marcadas «SOLO TERMINAL» y no se envían, igual que los
   comandos internos de la CLI (`/clear`, `/compact`, `/model`…), que solo funcionan escritos en la terminal.
-- **APROBAR LOTE / DENEGAR**: cuando una sesión pide permiso, el hook `PermissionRequest` lo muestra en la planta con la
+- **APROBAR / DENEGAR** (solo con un permiso pendiente): el hook `PermissionRequest` lo muestra en el panel con la
   entrada completa y espera hasta 20 s (`PIXEL_FACTORY_APPROVAL_WAIT_MS`). Si no decides, aparece el diálogo normal de
   la terminal. No se aprueba si la entrada estaba truncada o cambió (la decisión va ligada al hash de la entrada).
   `ExitPlanMode` siempre se decide en la terminal.
@@ -159,8 +196,11 @@ vivo hasta que llega su notificación de fin (o un `KillShell`/`TaskStop`, o 6 h
 - **Nombres**: cada sesión aparece con su nombre de Claude Code (el de `/rename`, o si no el título automático). Con
   el ✎ del registro de sesión le pones un alias solo para la fábrica (Enter guarda, vacío vuelve al original); se guarda en
   `~/.claude/pixel-factory/names.json` y sobrevive a reinicios del bridge. No cambia el nombre de la sesión.
-- **DETENER LÍNEA**: si hay un permiso pendiente lo deniega e interrumpe; si no, deniega la siguiente herramienta y le
-  pide a Claude que pare y espere.
+- **✓ HECHO** (`e`): para una sesión con la respuesta lista que ya leíste y no necesita nada más. La saca de TE TOCA
+  hasta que vuelva a hacer algo y cierra su espera en las métricas del día. Con un permiso o una pregunta pendiente
+  no se puede: esas necesitan respuesta.
+- **DETENER**: si hay un permiso pendiente lo deniega e interrumpe; si no, deniega la siguiente herramienta y le pide a
+  Claude que pare y espere.
 
 ### Hooks (necesarios para el panel de control)
 
@@ -177,19 +217,22 @@ Todas las rutas salvo `/`, `/app.js`, `/vendor/*` y `/health` exigen la cabecera
 TOKEN=$(node -p 'require(process.env.HOME + "/.claude/pixel-factory/bridge.json").token')
 # Estado completo + eventos en streaming (SSE: event snapshot, luego event event)
 curl -N -H "X-Factory-Token: $TOKEN" http://localhost:4321/events
-# Orden a un operador (agentId tal como aparece en el snapshot: main-xxxxxxxx o sub-<id>)
+# Orden a una estación (agentId tal como aparece en el snapshot: main-xxxxxxxx o sub-<id>)
 curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
   -d '{"agentId":"main-1a2b3c4d","kind":"command","text":"Cuando acabes, ejecuta los tests"}' http://localhost:4321/command
-# Skills que puede usar un operador (las de su sesión; un subagente hereda las de la principal)
+# Skills que puede usar una estación (las de su sesión; un subagente hereda las de la principal)
 curl -H "X-Factory-Token: $TOKEN" 'http://localhost:4321/skills?agentId=main-1a2b3c4d'
 # Log de la sesión: {entries: [{seq, ts, kind, text}], last}; con after=<last> solo lo nuevo
 curl -H "X-Factory-Token: $TOKEN" 'http://localhost:4321/transcript?agentId=main-1a2b3c4d&after=0'
-# Detener la línea
+# Métricas del día (solo totales; {available:false} en demo)
+curl -H "X-Factory-Token: $TOKEN" http://localhost:4321/stats
+# Detener la sesión
 curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
   -d '{"agentId":"main-1a2b3c4d","kind":"stop"}' http://localhost:4321/command
 ```
 
-`kind` admite `command` (con `text`), `stop`, `approve`/`deny` (con `requestId` e `inputHash` de `approval`) y
+`kind` admite `command` (con `text`), `stop`, `dismiss` (HECHO; 409 si la sesión no espera tras terminar su turno o
+tiene algo pendiente), `approve`/`deny` (con `requestId` e `inputHash` de `approval`) y
 `rename` (con `text`, hasta 40 caracteres; vacío restaura el nombre original), y
 `answer` (los mismos más `answers`: `{"<texto de la pregunta>": "<etiqueta>" | ["<etiqueta>", …]}`; un texto que no
 sea una etiqueta cuenta como «Otra respuesta»), y `reply` (con `requestId`, `inputHash` y `text`, de 1 a 2.000
@@ -203,27 +246,29 @@ Cada evento es un objeto; solo `agentId` es obligatorio. Los campos ausentes con
 | Campo | Tipo | Significado |
 |---|---|---|
 | `t` | número (s), epoch ms o ISO | Momento del evento; se ordena por él y se normaliza a 0 |
-| `agentId` | string | Identificador estable del operador |
+| `agentId` | string | Identificador estable de la estación |
 | `name` | string | Nombre en la placa (≤ 48) |
-| `zone` | `planning` · `assembly` · `qa` | También acepta `planner`, `scout`, `builder`, `worker`, `reviewer`, `judge`; si falta se deduce de `role` |
+| `zone` | `planning` · `assembly` · `qa` | La máquina que dibuja la estación (no su carril). También acepta `planner`, `scout`, `builder`, `worker`, `reviewer`, `judge`; si falta se deduce de `role` |
 | `role` | string | Rol libre («planner», «builder backend», «juez»…) |
-| `state` | `idle` · `thinking` · `working` · `handoff` · `approval_needed` · `completed` · `awaiting` | Animación del operador; `awaiting` («TU TURNO», con «?») es la sesión que terminó el turno y espera tu mensaje |
+| `state` | `idle` · `thinking` · `working` · `handoff` · `approval_needed` · `completed` · `awaiting` | Estado y carril: `approval_needed` y `awaiting` («RESPUESTA LISTA», la sesión terminó el turno y espera tu mensaje) van a TE TOCA |
 | `currentTask` | string | Tarea actual (placa y registro) |
 | `tool` | string | Herramienta en uso |
 | `toolDetail` | string | Detalle corto (fichero, comando descrito) |
 | `toAgentId` | string | En `handoff`: destinatario del paquete |
-| `xp` | número | XP acumulada (absoluta) |
 | `message` | string | Mensaje libre (registro de sesión) |
 
 Opcionales que la plantilla también entiende: `avatar` (`robot` · `human` · `scientist` · `worker`), `tasks`
 (`[{label, status: "done"|"doing"|"todo"}]`, la tira de tareas), `background` (`[{label, kind, since}]`, hasta 10
 procesos en segundo plano; `[]` los quita), `ticket` (`E-1234`; el nombre pasa a empezar por él), `ticketUrl` y
-`prs` (`[{number, url, repo}]`, hasta 5; solo URLs `https`), que salen como enlaces en la cabecera del registro,
+`prs` (`[{number, url, repo, state, ci, review}]`, hasta 5; solo URLs `https`; `state` `open`·`draft`·`merged`·`closed`,
+`ci` `pass`·`fail`·`pending`·`none`, `review` `approved`·`changes`·`required`), que salen como enlaces en la cabecera
+del registro y en la tabla, `waitingSince` (epoch ms en que empezó a esperarte), `waitKind` (`permission`·`question`·
+`reply`), `toolSince` (epoch ms de la herramienta abierta más antigua),
 `questionText` y `options` (en replay, una pregunta en texto con sus
 opciones, junto a `state: "approval_needed"`), `packageLabel` (rótulo del paquete en la cinta),
-`packageRoute` (`in` · `out`: un paquete que entra por el extremo izquierdo de la cinta hacia el operador o sale de
-él por el extremo derecho, a expedición, sin cambiar su estado), `xpDelta` (suma en vez de fijar), `removed: true`
-(retira al operador).
+`packageRoute` (`in` · `out`: un paquete que entra por el extremo izquierdo de la cinta hacia la estación o sale de
+ella por el extremo derecho, a expedición, sin cambiar su estado) y `removed: true` (retira la estación). `xp` y
+`xpDelta` se aceptan por compatibilidad y no se muestran.
 
 En vivo, el bridge saca paquetes en estos momentos (la foto inicial no los reproduce):
 
@@ -231,20 +276,21 @@ En vivo, el bridge saca paquetes en estos momentos (la foto inicial no los repro
 |---|---|---|
 | La sesión lanza un subagente | sesión → subagente | nombre del subagente |
 | El subagente termina | subagente → sesión | «informe» |
-| Mandas una orden desde el panel | entrada → operador (sobre) | «orden» |
-| Un `git commit` o `gh pr create` termina bien | operador → expedición | «commit» · «PR» |
-| Una tarea pasa a hecha | operador → expedición | la tarea, o «N tareas» |
+| Mandas una orden desde el panel | entrada → estación (sobre) | «orden» |
+| Un `git commit` o `gh pr create` termina bien | estación → expedición | «commit» · «PR» |
+| Una tarea pasa a hecha | estación → expedición | la tarea, o «N tareas» |
 
 ```json
 [
-  { "t": 0, "agentId": "planner-1", "name": "Arquitecta Vega", "zone": "planning", "role": "planner", "state": "thinking", "currentTask": "Leyendo el encargo", "xp": 0 },
-  { "t": 3, "agentId": "planner-1", "state": "handoff", "toAgentId": "builder-1", "currentTask": "Repartiendo lotes", "packageLabel": "blueprint.json", "xp": 20 },
-  { "t": 4, "agentId": "builder-1", "name": "Soporte Alpha", "zone": "assembly", "role": "builder", "avatar": "robot", "state": "working", "currentTask": "Soldando endpoints", "tool": "Edit", "toolDetail": "src/api.ts", "xp": 10 },
-  { "t": 7, "agentId": "builder-1", "state": "approval_needed", "currentTask": "Esperando permiso para migrar", "tool": "Bash", "toolDetail": "pnpm db:migrate" },
+  { "t": 0, "agentId": "planner-1", "name": "Diseño de facturas", "zone": "planning", "role": "planner", "state": "thinking", "currentTask": "Leyendo el ticket" },
+  { "t": 3, "agentId": "planner-1", "state": "handoff", "toAgentId": "builder-1", "currentTask": "Delegando", "packageLabel": "diseño.md" },
+  { "t": 4, "agentId": "builder-1", "name": "API de facturas", "zone": "assembly", "role": "builder", "avatar": "robot", "state": "working", "currentTask": "Editando", "tool": "Edit", "toolDetail": "src/api.ts" },
+  { "t": 7, "agentId": "builder-1", "state": "approval_needed", "waitKind": "permission", "currentTask": "Esperando aprobación: Bash", "tool": "Bash", "toolDetail": "pnpm db:migrate" },
   { "t": 8, "agentId": "builder-1", "packageRoute": "out", "packageLabel": "commit" },
-  { "t": 9, "agentId": "builder-1", "state": "handoff", "toAgentId": "reviewer-1", "packageLabel": "api.ts", "xp": 40 },
-  { "t": 10, "agentId": "reviewer-1", "name": "Inspectora Zeta", "zone": "qa", "role": "reviewer", "state": "working", "currentTask": "Ejecutando tests", "tool": "Bash", "xp": 15 },
-  { "t": 13, "agentId": "reviewer-1", "state": "completed", "currentTask": "Revisión superada", "xp": 60 }
+  { "t": 9, "agentId": "builder-1", "state": "handoff", "toAgentId": "reviewer-1", "packageLabel": "api.ts" },
+  { "t": 10, "agentId": "reviewer-1", "name": "Revisar la API", "zone": "qa", "role": "reviewer", "state": "working", "currentTask": "Ejecutando", "tool": "Bash" },
+  { "t": 13, "agentId": "reviewer-1", "state": "completed", "currentTask": "Revisión superada" },
+  { "t": 14, "agentId": "planner-1", "state": "awaiting", "waitKind": "reply", "currentTask": "Esperando tu respuesta", "prs": [{ "number": 7, "url": "https://github.com/example/factory/pull/7", "repo": "example/factory", "state": "open", "ci": "pass", "review": "approved" }] }
 ]
 ```
 
@@ -265,9 +311,14 @@ El bridge y el hook juntos pueden hacer que Claude ejecute cosas, así que todo 
   procesos en segundo plano y en LIVE los primeros 140 caracteres del mensaje final de cada turno. Nunca contenidos de
   ficheros ni salidas de herramientas.
 - El texto de la sesión (tus prompts y las respuestas de Claude) solo se sirve, redactado, por `GET /transcript` con
-  token, para el panel local; vive en memoria y desaparece al retirar el operador o parar el bridge.
-- Ticket y PRs: la rama (`gitBranch`) y las entradas `pr-link` vienen del propio log. Solo cuando no bastan, el bridge
-  ejecuta `gh pr view` (sin shell, de uno en uno, 10 s de límite, una vez por PR) para leer el título y la rama de la
-  PR; `--no-gh` lo desactiva. Ticket, enlaces y PRs no entran en `--export`. El panel solo enlaza URLs `https`.
+  token, para el panel local; vive en memoria y desaparece al retirar la estación o parar el bridge.
+- Ticket y PRs: la rama (`gitBranch`) y las entradas `pr-link` vienen del propio log. El bridge ejecuta `gh pr view`
+  (sin shell, de uno en uno, 10 s de límite) para leer el título y la rama de una PR cuando la rama no nombra el
+  ticket, y cada 3 min el estado, CI y review de la última PR de cada sesión visible (no vuelve a preguntar por las
+  mergeadas o cerradas). `--no-gh` lo desactiva. Ticket, enlaces, PRs y tiempos de espera no entran en `--export`.
+  El panel solo enlaza URLs `https` y solo acepta los valores fijos de estado, CI y review.
+- `GET /stats` (con token) devuelve solo totales y medianas del día: ni textos, ni nombres, ni ids. No va en el SSE,
+  la foto inicial ni `--export`.
+- Los avisos de escritorio llevan el nombre de la sesión y qué espera, nunca texto del chat.
 - La respuesta a una pregunta en texto va firmada con HMAC, ligada al `requestId` y al hash de la pregunta, y es de un
   solo uso; llega a Claude como continuación del turno por el canal autenticado del propio usuario.

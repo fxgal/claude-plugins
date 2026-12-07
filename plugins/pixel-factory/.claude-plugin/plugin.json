@@ -1,7 +1,7 @@
 {
   "name": "pixel-factory",
-  "version": "1.6.0",
-  "description": "Visualiza tus agentes de Claude Code como una fábrica pixel art: replay como artifact de React y bridge local en vivo para enviar órdenes, aprobar permisos, responder preguntas y detener la línea desde el navegador.",
+  "version": "1.7.0",
+  "description": "Bandeja de trabajo para tus sesiones de Claude Code con piel de fábrica pixel art: qué sesión te necesita y desde cuándo, estado de CI y review de sus PRs, métricas del día, atajos de teclado y avisos de escritorio, con órdenes, aprobaciones y respuestas desde el navegador.",
   "author": { "name": "fxgal" },
   "repository": "https://github.com/fxgal/claude-plugins",
   "license": "MIT",
