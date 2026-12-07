@@ -130,6 +130,17 @@
     "message": ""
   },
   {
+    "t": 2.5,
+    "agentId": "planner-1",
+    "name": "Arquitecta Vega",
+    "zone": "planning",
+    "role": "planner",
+    "avatar": "scientist",
+    "packageRoute": "in",
+    "packageLabel": "orden",
+    "message": "Orden recibida: prioriza la API de facturas"
+  },
+  {
     "t": 3,
     "agentId": "planner-1",
     "name": "Arquitecta Vega",
@@ -426,6 +437,28 @@
     "message": ""
   },
   {
+    "t": 14.5,
+    "agentId": "builder-2",
+    "name": "Soporte Beta",
+    "zone": "assembly",
+    "role": "builder",
+    "avatar": "robot",
+    "packageRoute": "out",
+    "packageLabel": "commit",
+    "message": "Commit creado"
+  },
+  {
+    "t": 15,
+    "agentId": "builder-1",
+    "name": "Soporte Alpha",
+    "zone": "assembly",
+    "role": "builder",
+    "avatar": "robot",
+    "packageRoute": "out",
+    "packageLabel": "Endpoints de facturas",
+    "message": "Tarea completada: Endpoints de facturas"
+  },
+  {
     "t": 15.5,
     "agentId": "builder-4",
     "name": "Operario Delta",
@@ -720,6 +753,17 @@
     "currentTask": "Veredicto: aprobado",
     "xp": 150,
     "message": ""
+  },
+  {
+    "t": 34,
+    "agentId": "planner-1",
+    "name": "Arquitecta Vega",
+    "zone": "planning",
+    "role": "planner",
+    "avatar": "scientist",
+    "packageRoute": "out",
+    "packageLabel": "PR",
+    "message": "PR creada"
   },
   {
     "t": 35,

@@ -527,8 +527,18 @@ function applyEvent(world, raw, now, animate) {
     }
     const label = clip(raw.packageLabel, 28) || fileLabel(a.toolDetail) || clip(a.currentTask, 22) || "lote";
     text = "Paquete «" + label + "» → " + b.name;
+    if (animate) addPackage(world, { from: id, to, color: ZONE_BY_ID[a.zone].color, zone: a.zone, label, d: 0, born: now });
+  } else if (raw.packageRoute === "in" || raw.packageRoute === "out") {
+    // A package that enters from the left end of the belt (an order for this station) or leaves
+    // through the right end (work shipped: a commit, a PR, a finished task). The state does not change.
+    const inbound = raw.packageRoute === "in";
+    const label = clip(raw.packageLabel, 28) || (inbound ? "orden" : "lote");
+    if (!raw.message) text = inbound ? "Orden «" + label + "» → " + a.name : "«" + label + "» → expedición";
     if (animate) {
-      world.packages.push({ from: id, to, color: ZONE_BY_ID[a.zone].color, zone: a.zone, label, d: 0, born: now });
+      addPackage(world, {
+        from: inbound ? ROUTE_IN : id, to: inbound ? id : ROUTE_OUT, kind: inbound ? "order" : "box",
+        color: ZONE_BY_ID[a.zone].color, zone: a.zone, label, d: 0, born: now,
+      });
     }
   }
   let gainLogged = a.xp > prevXp ? a.xp - prevXp : 0;
@@ -598,7 +608,23 @@ function makeStation(id, zone, x, y, row, beltY) {
   };
 }
 
+const ROUTE_IN = "@entrada";
+const ROUTE_OUT = "@expedicion";
+const MAX_PACKAGES = 40;
+function addPackage(world, p) {
+  world.packages.push(p);
+  if (world.packages.length > MAX_PACKAGES) world.packages.shift();
+}
 function packagePath(layout, from, to) {
+  const laneIn = layout.beltY + 8;
+  if (from === ROUTE_IN) {
+    const B = layout.stations.get(to);
+    return B ? [{ x: 0, y: laneIn }, { x: B.spurX, y: laneIn }, B.dock] : null;
+  }
+  if (to === ROUTE_OUT) {
+    const A = layout.stations.get(from);
+    return A ? [A.dock, { x: A.spurX, y: laneIn }, { x: layout.W, y: laneIn }] : null;
+  }
   const A = layout.stations.get(from);
   const B = layout.stations.get(to);
   if (!A || !B) return null;
@@ -1274,9 +1300,33 @@ function drawBox(g, x, y, kind) {
   g.fillRect(x + 2, y + 7, 3, 1);
 }
 
+function drawEnvelope(g, x, y, now) {
+  g.save();
+  g.globalCompositeOperation = "lighter";
+  g.globalAlpha = 0.25 + 0.12 * Math.sin(now * 10 + x);
+  g.fillStyle = "#fbbf24";
+  g.fillRect(x - 4, y - 3, 20, 16);
+  g.restore();
+  g.fillStyle = "#0b0d10";
+  g.fillRect(x - 1, y, 14, 11);
+  g.fillStyle = "#f8fafc";
+  g.fillRect(x, y + 1, 12, 9);
+  g.fillStyle = "#cbd5e1";
+  for (let i = 0; i < 5; i++) {
+    g.fillRect(x + i, y + 1 + i, 1, 1);
+    g.fillRect(x + 11 - i, y + 1 + i, 1, 1);
+  }
+  g.fillStyle = "#dc2626";
+  g.fillRect(x + 5, y + 5, 2, 2);
+}
+
 function drawPackage(g, p, now) {
   const x = Math.round(p.x) - 5;
   const y = Math.round(p.y) - 6;
+  if (p.kind === "order") {
+    drawEnvelope(g, x, y, now);
+    return;
+  }
   if (p.zone === "planning") {
     drawCube(g, x, y, now, "#38bdf8");
     return;

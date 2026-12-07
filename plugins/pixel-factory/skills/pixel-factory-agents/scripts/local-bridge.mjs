@@ -232,7 +232,7 @@ function standalonePage(events) {
 
 const EXPORT_FIELDS = [
   "t", "agentId", "name", "zone", "role", "avatar", "state", "currentTask", "tool", "toolDetail", "toAgentId", "toName",
-  "packageLabel", "xp", "xpDelta", "tasks", "removed",
+  "packageLabel", "packageRoute", "xp", "xpDelta", "tasks", "removed",
 ];
 function cleanExportValue(key, v) {
   if (typeof v === "string") return v.slice(0, 400);
@@ -310,6 +310,16 @@ function hostOf(url) {
   } catch (err) {
     return "";
   }
+}
+// Bash commands whose success ships work out of the factory. Only the label leaves the bridge, never the command.
+const SHIP_COMMANDS = [
+  { re: /(?:^|[\s;&|(])gh\s+pr\s+create\b/, label: "PR" },
+  { re: /(?:^|[\s;&|(])git\s+(?:-[Cc]\s+\S+\s+)*commit\b/, label: "commit" },
+];
+function shipLabelFor(name, input) {
+  if (name !== "Bash" || typeof input.command !== "string") return "";
+  const hit = SHIP_COMMANDS.find((c) => c.re.test(input.command));
+  return hit ? hit.label : "";
 }
 function mapTaskStatus(s) {
   const k = String(s || "").toLowerCase();
@@ -450,7 +460,8 @@ function createFactory(o, token) {
       a.baseName = fields.name;
       if (F.aliases.has(id)) fields = { ...fields, name: F.aliases.get(id) };
     }
-    const { toAgentId, packageLabel, ...persist } = fields;
+    // Package fields describe a one-off movement on the belt, not the operator's state.
+    const { toAgentId, packageLabel, packageRoute, ...persist } = fields;
     Object.assign(a, persist);
     if (persist.state && persist.state !== "approval_needed") delete a.approval;
     const m = F.meta.get(id);
@@ -531,8 +542,15 @@ function createTailer(o, F) {
     const input = b.input && typeof b.input === "object" ? b.input : {};
     const d = describeTool(name, input, f.cwd);
     const fields = { state: d.state, currentTask: d.task, tool: d.toolLabel, toolDetail: d.detail, message: "", xp: xpOf(f.agentId) + 2 };
+    const ship = shipLabelFor(name, input);
+    if (ship && typeof b.id === "string") f.shipByToolUse.set(b.id, ship);
+    const finished = [];
     if (name === "TodoWrite" && Array.isArray(input.todos)) {
       fields.tasks = input.todos.slice(0, 30).map((t) => ({ label: clip(t && (t.content || t.activeForm), 120), status: mapTaskStatus(t && t.status) }));
+      // TodoWrite rewrites the whole list: a task is newly finished when it was listed before and not yet done.
+      const before = new Map(f.tasks.map((t) => [t.label, t.status]));
+      for (const t of fields.tasks) if (t.status === "done" && before.has(t.label) && before.get(t.label) !== "done") finished.push(t.label);
+      f.tasks = fields.tasks.map((t) => ({ ...t }));
     } else if (name === "TaskCreate") {
       const task = { label: clip(oneLine(input.subject || input.prompt || input.description), 120), status: "todo" };
       if (task.label) {
@@ -544,11 +562,19 @@ function createTailer(o, F) {
       const t = f.taskById.get(String(input.taskId));
       if (t && input.status) {
         if (input.status === "deleted") f.tasks = f.tasks.filter((x) => x !== t);
-        else t.status = mapTaskStatus(input.status);
+        else {
+          const status = mapTaskStatus(input.status);
+          if (status === "done" && t.status !== "done") finished.push(t.label);
+          t.status = status;
+        }
         fields.tasks = f.tasks.slice(-30);
       }
     }
     F.upsert(f.agentId, fields, { silent });
+    if (!silent && finished.length) {
+      const label = finished.length === 1 ? clip(finished[0], 24) : `${finished.length} tareas`;
+      F.upsert(f.agentId, { packageRoute: "out", packageLabel: label, message: `Tarea completada: ${clip(finished.join(" · "), 120)}` });
+    }
   }
   function processLine(f, obj, silent) {
     if (!obj || typeof obj !== "object") return;
@@ -592,7 +618,10 @@ function createTailer(o, F) {
             if (m) f.taskById.set(m[1], task);
             f.taskByToolUse.delete(b.tool_use_id);
           }
+          const ship = f.shipByToolUse.get(b.tool_use_id);
+          if (ship) f.shipByToolUse.delete(b.tool_use_id);
           if (b.is_error) F.upsert(f.agentId, { message: "La herramienta devolvió un error" }, { silent });
+          else if (ship && !silent) F.upsert(f.agentId, { packageRoute: "out", packageLabel: ship, message: ship === "PR" ? "PR creada" : "Commit creado" });
         } else if (b.type === "text" && isHumanText(b.text)) human = true;
       }
       if (human) humanPrompt(f, silent);
@@ -680,7 +709,7 @@ function createTailer(o, F) {
     const st = await statSafe(f.path);
     if (!st) return;
     Object.assign(f, {
-      offset: st.size, partialBuf: Buffer.alloc(0), cwd: "", tasks: [], taskByToolUse: new Map(), taskById: new Map(),
+      offset: st.size, partialBuf: Buffer.alloc(0), cwd: "", tasks: [], taskByToolUse: new Map(), taskById: new Map(), shipByToolUse: new Map(),
       finishedEmitted: false, badLines: 0, mtimeMs: st.mtimeMs, metaMtime: 0, title: "", titleFromName: false,
     });
     files.set(f.path, f);
@@ -1032,7 +1061,7 @@ function startServer(o, F, tailer, token) {
       } else if (kind === "stop") {
         F.upsert(agentId, { state: "idle", currentTask: "Línea detenida (demo)", tool: "", toolDetail: "" });
       } else {
-        F.upsert(agentId, { message: `Orden recibida (demo): ${clip(text, 100)}` });
+        F.upsert(agentId, { message: `Orden recibida (demo): ${clip(text, 100)}`, packageRoute: "in", packageLabel: "orden" });
       }
       return { ok: true, message: "Modo demo: orden simulada" };
     }
@@ -1076,7 +1105,10 @@ function startServer(o, F, tailer, token) {
     const redirected = m.kind === "sub" && m.finished;
     const target = m.kind === "sub" && !m.finished ? m.subId : "main";
     F.appendInbox(m.sessionId, { id: crypto.randomUUID(), ts: Date.now(), kind, text: kind === "stop" ? "" : text, target, targetName: a.name });
-    F.upsert(agentId, { message: kind === "stop" ? "Orden DETENER LÍNEA en cola" : `Orden en cola: ${clip(text, 100)}` });
+    F.upsert(
+      agentId,
+      kind === "stop" ? { message: "Orden DETENER LÍNEA en cola" } : { message: `Orden en cola: ${clip(text, 100)}`, packageRoute: "in", packageLabel: "orden" },
+    );
     const where = redirected ? " (el subagente ya terminó: va a la sesión principal)" : "";
     return {
       ok: true,

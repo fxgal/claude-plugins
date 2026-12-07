@@ -141,7 +141,19 @@ Cada evento es un objeto; solo `agentId` es obligatorio. Los campos ausentes con
 
 Opcionales que la plantilla también entiende: `avatar` (`robot` · `human` · `scientist` · `worker`), `tasks`
 (`[{label, status: "done"|"doing"|"todo"}]`, el checklist de producción), `packageLabel` (rótulo del paquete en la cinta),
-`xpDelta` (suma en vez de fijar), `removed: true` (retira al operador).
+`packageRoute` (`in` · `out`: un paquete que entra por el extremo izquierdo de la cinta hacia el operador o sale de
+él por el extremo derecho, a expedición, sin cambiar su estado), `xpDelta` (suma en vez de fijar), `removed: true`
+(retira al operador).
+
+En vivo, el bridge saca paquetes en estos momentos (la foto inicial no los reproduce):
+
+| Momento | Recorrido | Rótulo |
+|---|---|---|
+| La sesión lanza un subagente | sesión → subagente | nombre del subagente |
+| El subagente termina | subagente → sesión | «informe» |
+| Mandas una orden desde el panel | entrada → operador (sobre) | «orden» |
+| Un `git commit` o `gh pr create` termina bien | operador → expedición | «commit» · «PR» |
+| Una tarea del checklist pasa a hecha | operador → expedición | la tarea, o «N tareas» |
 
 ```json
 [
@@ -149,6 +161,7 @@ Opcionales que la plantilla también entiende: `avatar` (`robot` · `human` · `
   { "t": 3, "agentId": "planner-1", "state": "handoff", "toAgentId": "builder-1", "currentTask": "Repartiendo lotes", "packageLabel": "blueprint.json", "xp": 20 },
   { "t": 4, "agentId": "builder-1", "name": "Soporte Alpha", "zone": "assembly", "role": "builder", "avatar": "robot", "state": "working", "currentTask": "Soldando endpoints", "tool": "Edit", "toolDetail": "src/api.ts", "xp": 10 },
   { "t": 7, "agentId": "builder-1", "state": "approval_needed", "currentTask": "Esperando permiso para migrar", "tool": "Bash", "toolDetail": "pnpm db:migrate" },
+  { "t": 8, "agentId": "builder-1", "packageRoute": "out", "packageLabel": "commit" },
   { "t": 9, "agentId": "builder-1", "state": "handoff", "toAgentId": "reviewer-1", "packageLabel": "api.ts", "xp": 40 },
   { "t": 10, "agentId": "reviewer-1", "name": "Inspectora Zeta", "zone": "qa", "role": "reviewer", "state": "working", "currentTask": "Ejecutando tests", "tool": "Bash", "xp": 15 },
   { "t": 13, "agentId": "reviewer-1", "state": "completed", "currentTask": "Revisión superada", "xp": 60 }
