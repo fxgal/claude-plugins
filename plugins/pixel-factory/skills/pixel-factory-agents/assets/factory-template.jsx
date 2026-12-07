@@ -2900,7 +2900,10 @@ export default function PixelFactory() {
     const qDisabled = busy || (canCommand && apExpired);
     const answers = isQuestion ? buildAnswers(ap, draft) : null;
     const answerDisabled = qDisabled || !answers;
-    const deadline = remaining !== null ? " · " + (apExpired ? "plazo vencido: responde en la terminal" : "quedan " + remaining + " s") : "";
+    const left = remaining === null ? "" : remaining > 120 ? Math.ceil(remaining / 60) + " min" : remaining + " s";
+    const deadline = remaining !== null ? " · " + (apExpired ? "plazo vencido: responde en la terminal" : "quedan " + left) : "";
+    // Once a text question stops waiting, the box goes back to sending ordinary orders.
+    const replyMode = isTextQ && !(canCommand && apExpired);
     const editDraft = (fn) =>
       setQDraft((d0) => {
         const d = d0.rid === draft.rid ? d0 : { rid: draft.rid, picks: {}, other: {} };
@@ -3146,7 +3149,7 @@ export default function PixelFactory() {
       logBox,
     );
 
-    const send = () => act(isTextQ && canCommand ? "reply" : "command");
+    const send = () => act(replyMode && canCommand ? "reply" : "command");
     controlPanel = h(
       Window,
       { title: canCommand ? "CONTROL LOCAL" : "CONTROL · MODO NUBE", style: { minHeight: 0, minWidth: 0, flex: 1, width: "100%" } },
@@ -3177,7 +3180,7 @@ export default function PixelFactory() {
               h("button", { style: btnStyle("#fb923c", denyDisabled, true), disabled: denyDisabled, onClick: () => act("deny") }, "✖ DENEGAR"),
               h("button", { style: btnStyle("#ef4444", busy, true), disabled: busy, onClick: () => act("stop") }, "⛔ DETENER LÍNEA"),
             ),
-        h("div", { style: ST.title }, isTextQ ? "TU RESPUESTA" : "COMANDO"),
+        h("div", { style: ST.title }, replyMode ? "TU RESPUESTA" : "COMANDO"),
         h(
           "div",
           { style: { display: "flex", gap: 6 } },
@@ -3214,7 +3217,7 @@ export default function PixelFactory() {
             role: "combobox",
             "aria-expanded": !!(suggestions && suggestions.items.length),
             "aria-autocomplete": "list",
-            placeholder: isTextQ
+            placeholder: replyMode
               ? "Responde a " + agent.name + "…"
               : canCommand
                 ? "Orden para " + agent.name + "… («/» para skills)"
@@ -3224,7 +3227,7 @@ export default function PixelFactory() {
               boxShadow: "inset 0 0 0 1px #4a5d7e", fontFamily: MONO, fontSize: 12, padding: "6px 8px",
             },
           }),
-          h("button", { style: btnStyle(isTextQ ? "#22c55e" : "#60a5fa", busy, true), disabled: busy, onClick: send }, isTextQ ? "RESPONDER" : canCommand ? "ENVIAR" : "COPIAR"),
+          h("button", { style: btnStyle(replyMode ? "#22c55e" : "#60a5fa", busy, true), disabled: busy, onClick: send }, replyMode ? "RESPONDER" : canCommand ? "ENVIAR" : "COPIAR"),
         ),
         slash ? skillMenu() : null,
         orderBlock ? h("div", { style: { color: "#f87171", fontSize: 10, lineHeight: 1.45 } }, "⚠ " + orderBlock) : null,
@@ -3237,8 +3240,8 @@ export default function PixelFactory() {
         h(
           "div",
           { style: { color: "#64748b", fontSize: 10, lineHeight: 1.45 } },
-          isTextQ
-            ? "Tu respuesta llega a la sesión en cuanto la envías."
+          replyMode
+            ? "Tu respuesta despierta a la sesión en cuanto la envías. Si escribes en la terminal, esta pregunta se cierra."
             : canCommand
               ? "La orden llega a la sesión en su siguiente herramienta o al terminar el turno."
               : "Modo nube: los botones copian la instrucción dirigida a este operador.",

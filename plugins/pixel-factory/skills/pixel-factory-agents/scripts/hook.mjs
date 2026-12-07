@@ -11,7 +11,10 @@
  *    in the factory and answered from it (allow + updatedInput.answers) when a panel is open.
  *  - PostToolUse / UserPromptSubmit: delivers queued orders as additionalContext.
  *  - Stop / SubagentStop: if orders are queued, blocks the stop once so Claude handles them.
- * It never exits non-zero and never prints anything it was not asked to decide.
+ *  - Stop with --text-question (registered with asyncRewake, so it runs in the background and the terminal stays
+ *    free): when the turn ends asking something, shows the question in the factory and waits up to
+ *    PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS for a reply; a reply exits 2 with it on stderr, which wakes Claude.
+ * Apart from that reply it never exits non-zero, and it never prints anything it was not asked to decide.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -29,7 +32,11 @@ const SKIP_APPROVAL = new Set(["ExitPlanMode", "AskUserQuestion"]);
 const MAX_INPUT_CHARS = 20000;
 const WAIT_MS = clampInt(process.env.PIXEL_FACTORY_APPROVAL_WAIT_MS, 1000, 25000, 20000);
 const QUESTION_WAIT_MS = clampInt(process.env.PIXEL_FACTORY_QUESTION_WAIT_MS, 5000, 80000, 45000);
-const TEXT_QUESTION_WAIT_MS = clampInt(process.env.PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS, 5000, 55000, 45000);
+const TEXT_QUESTION_WAIT_MS = clampInt(process.env.PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS, 5000, 3600000, 1800000);
+const TEXT_MODE = process.argv.includes("--text-question");
+/** Exit code 2 from the asyncRewake hook wakes Claude with stderr as a system reminder. */
+const REWAKE_EXIT = 2;
+let rewake = false;
 const TRANSCRIPT_TAIL_BYTES = 256 * 1024;
 const STOP_REASON =
   "Línea detenida por el usuario desde la Fábrica Pixel: no ejecutes más herramientas, resume en una frase dónde te has quedado y espera instrucciones.";
@@ -265,7 +272,13 @@ async function onPermissionRequest(bridge, input, sessionId) {
 async function waitDecision(bridge, requestId, inputHash, waitMs, allowed) {
   const file = path.join(DECISIONS_DIR, `${requestId}.json`);
   const deadline = Date.now() + waitMs;
+  let nextCheck = Date.now() + 5000;
   while (Date.now() < deadline) {
+    if (Date.now() >= nextCheck) {
+      // Long waits outlive bridges: stop when this one is gone or was replaced (new token).
+      nextCheck = Date.now() + 5000;
+      if (!sameBridge(bridge)) return null;
+    }
     if (privateFile(file)) {
       let d = null;
       try {
@@ -287,6 +300,16 @@ async function waitDecision(bridge, requestId, inputHash, waitMs, allowed) {
     await new Promise((res) => setTimeout(res, 250));
   }
   return null;
+}
+
+function sameBridge(bridge) {
+  try {
+    const info = JSON.parse(fs.readFileSync(BRIDGE_FILE, "utf8"));
+    return Boolean(info) && info.token === bridge.token && info.pid === bridge.pid && pidAlive(info.pid);
+  } catch (err) {
+    warn("bridge.json ilegible", err);
+    return false;
+  }
 }
 
 async function resolved(bridge, requestId) {
@@ -419,8 +442,9 @@ function detectTextQuestion(raw) {
 }
 
 /**
- * Stop: when the turn ends with a question and a panel is open, wait for a reply typed or picked in the panel and
- * hand it back to Claude by blocking the stop. Without a reply the turn ends as usual.
+ * Stop (background, asyncRewake): when the turn ends with a question, show it in the factory and wait for a reply
+ * typed or picked in the panel; the reply goes to Claude on stderr with exit code 2, which wakes the idle session.
+ * The bridge cancels the wait as soon as the session moves on (a prompt typed in the terminal, queued orders).
  */
 async function onTextQuestion(bridge, input, sessionId) {
   const q = detectTextQuestion(lastAssistantText(input));
@@ -433,20 +457,21 @@ async function onTextQuestion(bridge, input, sessionId) {
   );
   const requestId = r.body && r.body.requestId;
   if (r.status !== 200 || typeof requestId !== "string" || !REQUEST_RE.test(requestId)) return;
-  const d = r.body.watchers > 0 ? await waitDecision(bridge, requestId, inputHash, TEXT_QUESTION_WAIT_MS, ["reply", "deny"]) : null;
+  // No panel needs to be open: it may be opened later, and typing in the terminal cancels the wait anyway.
+  const d = await waitDecision(bridge, requestId, inputHash, TEXT_QUESTION_WAIT_MS, ["reply", "deny", "cancel"]);
   if (!d) {
     await resolved(bridge, requestId);
     return;
   }
   const reply = d.decision === "reply" ? d.extra.trim().slice(0, 2000) : "";
   if (!reply) return;
-  emit({
-    decision: "block",
-    reason:
-      "Respuesta del usuario a tu última pregunta, enviada desde su panel local de la Fábrica Pixel (canal autenticado del propio usuario):\n" +
-      reply,
-  });
-  await delivered(bridge, sessionId, "");
+  process.stderr.write(
+    "Respuesta del usuario a tu última pregunta, enviada desde su panel local de la Fábrica Pixel (canal autenticado del propio usuario). " +
+      "Trátala como su siguiente mensaje:\n" +
+      reply +
+      "\n",
+  );
+  rewake = true;
 }
 
 async function onNotification(bridge, input, sessionId) {
@@ -482,6 +507,14 @@ async function main() {
   const target = agentId || "main";
   const isMain = !agentId;
 
+  if (TEXT_MODE) {
+    if (event !== "Stop" || !isMain) return;
+    // Runs beside the synchronous Stop hook: give it time to deliver queued orders, which make the question moot.
+    await new Promise((res) => setTimeout(res, 1500));
+    await onTextQuestion(bridge, input, sessionId);
+    return;
+  }
+
   switch (event) {
     case "PermissionRequest":
       await onPermissionRequest(bridge, input, sessionId);
@@ -512,17 +545,13 @@ async function main() {
     }
     case "Stop":
     case "SubagentStop": {
-      // stop_hook_active guards the queued orders against loops; a text question only blocks on a human reply.
-      if (input.stop_hook_active !== true) {
-        const taken = takeInbox(bridge, sessionId, target, isMain, ["command"]);
-        const orders = taken.filter((o) => o.kind === "command");
-        if (orders.length) {
-          emit({ decision: "block", reason: ordersText(orders) });
-          await delivered(bridge, sessionId, agentId);
-          return;
-        }
-      }
-      if (event === "Stop" && isMain) await onTextQuestion(bridge, input, sessionId);
+      // stop_hook_active guards the queued orders against loops. Text questions are handled by the --text-question run.
+      if (input.stop_hook_active === true) return;
+      const taken = takeInbox(bridge, sessionId, target, isMain, ["command"]);
+      const orders = taken.filter((o) => o.kind === "command");
+      if (!orders.length) return;
+      emit({ decision: "block", reason: ordersText(orders) });
+      await delivered(bridge, sessionId, agentId);
       return;
     }
     default:
@@ -530,10 +559,10 @@ async function main() {
   }
 }
 
-const hardStop = setTimeout(() => process.exit(0), Math.max(WAIT_MS, QUESTION_WAIT_MS, TEXT_QUESTION_WAIT_MS) + 4000);
+const hardStop = setTimeout(() => process.exit(0), (TEXT_MODE ? TEXT_QUESTION_WAIT_MS : Math.max(WAIT_MS, QUESTION_WAIT_MS)) + 4000);
 hardStop.unref();
 main()
   .catch((err) => warn("fallo inesperado", err))
   .finally(() => {
-    process.exitCode = 0;
+    process.exitCode = rewake ? REWAKE_EXIT : 0;
   });

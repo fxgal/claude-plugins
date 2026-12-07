@@ -56,8 +56,20 @@ Si eres un agente y te piden abrir la fábrica desde una sesión:
 
 Imprime una URL `http://localhost:4321/#t=<token>`: ábrela (el token va en el fragmento, no llega a ningún servidor y
 solo vale para esa ejecución). La página pasa a **LIVE** y muestra cada sesión de Claude Code de los últimos 60 min como
-un operador del laboratorio y cada subagente como un robot en su zona (scout/plan → laboratorio, review/judge/test → QA,
-el resto → ensamblaje). Cada herramienta cambia el estado y la tarea; lanzar un subagente envía un paquete por la cinta.
+un operador y cada subagente como un robot en su zona. Cada herramienta cambia el estado y la tarea; lanzar un
+subagente envía un paquete por la cinta.
+
+**Zonas:**
+- **Sesiones:** se mueven según lo que hacen.
+  - **Línea de ensamblaje:** mientras editan (`Edit`, `Write`…) o construyen (commit, push, install, build, generate).
+  - **Control de calidad:** mientras corren tests, lint o typecheck, o una skill de review/QA.
+  - **Laboratorio:** cuando leen o esperan tu mensaje.
+  - En el último minuto, editar y probar pesan más que las lecturas de alrededor.
+  - La estación solo cambia de zona cuando la nueva actividad dura 30 s seguidos, así no baila con cada herramienta.
+- **Subagentes:** zona fija, según su tipo y su descripción:
+  - scout/plan/explore → laboratorio;
+  - review/judge/test/verif → QA;
+  - el resto → ensamblaje.
 
 Opciones útiles:
 
@@ -114,13 +126,22 @@ vivo hasta que llega su notificación de fin (o un `KillShell`/`TaskStop`, o 6 h
   varias, más «Otra respuesta» de texto libre) y espera hasta 45 s (`PIXEL_FACTORY_QUESTION_WAIT_MS`, máximo 80 s).
   RESPONDER se activa cuando todas tienen respuesta; si no respondes, la pregunta sale en la terminal como siempre.
   Funciona en cualquier modo de permisos, también en bypass.
-- **Preguntas en texto / TU RESPUESTA**: cuando la sesión principal termina el turno con una pregunta escrita (alguna
-  de sus 5 últimas líneas, fuera de bloques de código y URLs, lleva `?`) o con 2 o más opciones numeradas (`1.`, `2)`,
-  `**3.**`…), el hook `Stop` la muestra en el panel con un botón por opción (hasta 9) y un campo libre, y espera hasta
-  45 s (`PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS`, de 5 a 55 s). Tu respuesta le llega a Claude como continuación del turno.
-  Mientras espera, la terminal sigue «trabajando» y lo que escribas allí queda en cola; si no respondes, el turno
-  termina como siempre y contestas en la terminal. Los subagentes no esperan.
-- Si no hay ninguna pestaña del panel abierta, el hook no espera: permisos y preguntas van directos a la terminal.
+- **Preguntas en texto / TU RESPUESTA**:
+  - **Cuándo sale:** la sesión principal termina el turno con una pregunta escrita o con opciones numeradas.
+    - Pregunta escrita: alguna de sus 5 últimas líneas lleva `?` (sin contar bloques de código ni URLs).
+    - Opciones numeradas: 2 o más (`1.`, `2)`, `**3.**`…).
+  - **Qué muestra:** el panel enseña la pregunta con un botón por opción (hasta 9) y un campo libre.
+  - **Espera:**
+    - La espera corre en un hook `Stop` en segundo plano (`asyncRewake`), así que la terminal queda libre.
+    - Dura hasta 30 min (`PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS`, de 5 s a 60 min). No hace falta tener el panel abierto.
+  - **Al responder:** despiertas a la sesión aunque esté parada, y Claude recibe tu respuesta como tu siguiente mensaje.
+  - **Cuándo se cierra sin respuesta:**
+    - si escribes en la terminal;
+    - si llega una orden en cola;
+    - si la sesión vuelve a trabajar;
+    - si vence el plazo.
+  - Los subagentes no esperan.
+- Si no hay ninguna pestaña del panel abierta, permisos y `AskUserQuestion` no esperan y van directos a la terminal.
 - **Límite:** los diálogos propios de la CLI (activar un plugin, confirmar `/reload-plugins`…) no se escriben en el log
   ni disparan ningún hook, así que la fábrica no puede verlos ni responderlos.
 - **Nombres**: cada sesión aparece con su nombre de Claude Code (el de `/rename`, o si no el título automático). Con
@@ -160,8 +181,8 @@ curl -X POST -H "X-Factory-Token: $TOKEN" -H 'Content-Type: application/json' \
 `rename` (con `text`, hasta 40 caracteres; vacío restaura el nombre original), y
 `answer` (los mismos más `answers`: `{"<texto de la pregunta>": "<etiqueta>" | ["<etiqueta>", …]}`; un texto que no
 sea una etiqueta cuenta como «Otra respuesta»), y `reply` (con `requestId`, `inputHash` y `text`, de 1 a 2.000
-caracteres) para una pregunta en texto (`approval.kind = "text_question"`); `approve`/`deny`/`answer` sobre ella
-devuelven 409.
+caracteres) para una pregunta en texto (`approval.kind = "text_question"`). Sobre una pregunta en texto,
+`approve`/`deny`/`answer` devuelven 409, y `reply` devuelve 410 si la sesión ya no espera esa respuesta.
 
 ## Esquema de eventos
 

@@ -42,6 +42,8 @@ const TAIL_BYTES = 256 * 1024;
 const MAX_READ = 8 * 1024 * 1024;
 const MAX_LINE = 4 * 1024 * 1024;
 const IDLE_MS = 2 * 60 * 1000;
+/** Upper bound for a text question's wait (the background Stop hook's PIXEL_FACTORY_TEXT_QUESTION_WAIT_MS). */
+const TEXT_QUESTION_MAX_MS = 60 * 60 * 1000;
 const MAX_CLIENTS = 8;
 const ORDERS_PER_MINUTE = 5;
 
@@ -303,6 +305,41 @@ function zoneFor(text) {
   if (/(plan|scout|explor|research|investig|arquitect|architect|design|diseñ)/.test(s)) return "planning";
   if (/(review|judge|juez|verif|qa\b|quality|calidad|test|audit|valid|inspec)/.test(s)) return "qa";
   return "assembly";
+}
+/** How long a main session must keep doing another zone's work before its station moves there. */
+const ZONE_HOLD_MS = 30 * 1000;
+/** Edits and tests count for this long: the reads around them do not pull the station back to planning. */
+const ZONE_WINDOW_MS = 60 * 1000;
+const QA_CMD_RE =
+  /\b(test|tests|jest|vitest|pytest|playwright|cypress|e2e|mocha|coverage|tsc|typecheck|type-check|lint|eslint|biome|ruff|mypy|pyright|check|checks|format:check)\b/;
+const BUILD_CMD_RE =
+  /\b(git\s+(commit|push|merge|rebase|cherry-pick|apply|am)|(pnpm|npm|yarn|bun)\s+(install|add|i|ci)|build|codegen|generate|migrate|patch)\b|\bsed\s+-i\b/;
+/** Which zone a main session's tool call belongs to; null when it says nothing (the station stays where it is). */
+function activityZone(name, input) {
+  switch (name) {
+    case "Edit":
+    case "Write":
+    case "MultiEdit":
+    case "NotebookEdit":
+      return "assembly";
+    case "Bash": {
+      const cmd = String(input.command || "").toLowerCase();
+      if (QA_CMD_RE.test(cmd)) return "qa";
+      return BUILD_CMD_RE.test(cmd) ? "assembly" : null;
+    }
+    case "Skill":
+      return /(review|qa|test|verif|audit|secur|check|lint)/i.test(String(input.skill || "")) ? "qa" : null;
+    case "Read":
+    case "Grep":
+    case "Glob":
+    case "LSP":
+    case "WebSearch":
+    case "WebFetch":
+    case "EnterPlanMode":
+      return "planning";
+    default:
+      return null;
+  }
 }
 function relPath(p, cwd) {
   if (typeof p !== "string" || !p) return "";
@@ -592,6 +629,7 @@ function createFactory(o, token) {
     F.meta.delete(id);
     F.skills.delete(id);
     F.transcript.delete(id);
+    F.lastDelivered.delete(id);
     F.broadcast({ agentId: id, removed: true });
   };
   F.snapshot = () => ({ agents: [...F.agents.values()].map((a) => ({ ...a })), log: F.ring.slice(-30) });
@@ -599,6 +637,8 @@ function createFactory(o, token) {
     for (const p of F.pending.values()) if (p.agentId === agentId) return p;
     return null;
   };
+  /** agentId -> when the hooks last delivered queued orders to it. */
+  F.lastDelivered = new Map();
   F.writeDecision = (p, decision, interrupt, extra = "") => {
     const ts = Date.now();
     const mac = hmac(token, [p.requestId, decision, p.inputHash, String(interrupt), extra]);
@@ -722,7 +762,50 @@ function createTailer(o, F) {
     const toolUseId = tag("tool-use-id");
     if (!(toolUseId && endBackground(f, toolUseId, status, ts, silent))) endBackground(f, tag("task-id"), status, ts, silent);
   }
+  /**
+   * Main sessions move between zones with what they do: editing → assembly, tests/lint/reviews → qa, reading or
+   * waiting for the user → planning. Edits and tests win over the reads around them for ZONE_WINDOW_MS, and the
+   * station only moves once the new zone has held for ZONE_HOLD_MS, so it does not bounce on every tool call.
+   */
+  function zoneVote(f, zone, ts) {
+    if (f.kind !== "main" || !zone) return;
+    f.zoneVotes.push({ zone, ts });
+    if (f.zoneVotes.length > 200) f.zoneVotes.splice(0, f.zoneVotes.length - 200);
+  }
+  function dominantZone(f, now) {
+    const a = F.agents.get(f.agentId);
+    if (!a) return null;
+    if (["idle", "awaiting", "completed"].includes(a.state)) return "planning";
+    f.zoneVotes = f.zoneVotes.filter((v) => now - v.ts <= ZONE_WINDOW_MS);
+    let work = null;
+    for (const v of f.zoneVotes) if (v.zone !== "planning") work = v.zone;
+    if (work) return work;
+    return f.zoneVotes.length ? "planning" : null;
+  }
+  function settleZone(f, now, silent, immediate) {
+    if (f.kind !== "main") return;
+    const a = F.agents.get(f.agentId);
+    const want = dominantZone(f, now);
+    if (!a || !want || want === a.zone) {
+      f.zoneCand = null;
+      return;
+    }
+    if (!f.zoneCand || f.zoneCand.zone !== want) f.zoneCand = { zone: want, since: now };
+    if (immediate || now - f.zoneCand.since >= ZONE_HOLD_MS) {
+      f.zoneCand = null;
+      F.upsert(f.agentId, { zone: want }, { silent });
+    }
+  }
+  /** A pending text question is over once the session moves on (a new prompt in the terminal, a tool call). */
+  function cancelTextQuestion(f, silent) {
+    if (silent || f.kind !== "main") return;
+    const p = F.pendingFor(f.agentId);
+    if (!p || p.kind !== "text_question" || f.lineTs < p.createdAt - 1000) return;
+    F.writeDecision(p, "cancel", false);
+    F.log(f.agentId, "question", "La sesión siguió sin esperar la respuesta de la planta");
+  }
   function humanPrompt(f, silent) {
+    cancelTextQuestion(f, silent);
     F.upsert(
       f.agentId,
       { state: "thinking", currentTask: f.kind === "main" ? "Leyendo tu mensaje" : "Leyendo el encargo", tool: "", toolDetail: "", message: "" },
@@ -747,6 +830,8 @@ function createTailer(o, F) {
     const input = b.input && typeof b.input === "object" ? b.input : {};
     const d = describeTool(name, input, f.cwd);
     const fields = { state: d.state, currentTask: d.task, tool: d.toolLabel, toolDetail: d.detail, message: "", xp: xpOf(f.agentId) + 2 };
+    cancelTextQuestion(f, silent);
+    zoneVote(f, activityZone(name, input), f.lineTs);
     if (name === "Bash") {
       const desc = input.description ? `${oneLine(input.description)}\n` : "";
       F.log(f.agentId, "tool", `Bash: ${desc}$ ${clip(String(input.command || ""), 1200)}`, f.lineTs);
@@ -960,7 +1045,7 @@ function createTailer(o, F) {
     if (!st) return;
     Object.assign(f, {
       offset: st.size, partialBuf: Buffer.alloc(0), cwd: "", tasks: [], taskByToolUse: new Map(), taskById: new Map(), shipByToolUse: new Map(),
-      bg: new Map(), pendingBg: new Map(), killByToolUse: new Map(), lineTs: Date.now(),
+      bg: new Map(), pendingBg: new Map(), killByToolUse: new Map(), lineTs: Date.now(), zoneVotes: [], zoneCand: null,
       finishedEmitted: false, badLines: 0, mtimeMs: st.mtimeMs, metaMtime: 0, title: "", titleFromName: false,
     });
     files.set(f.path, f);
@@ -984,6 +1069,8 @@ function createTailer(o, F) {
       F.upsert(f.agentId, { state: "idle", currentTask: "En espera", tool: "", toolDetail: "" }, { silent: true });
       if (m) m.lastActivity = st.mtimeMs;
     }
+    // The tail is history: place the station where its latest work belongs, without the hold.
+    settleZone(f, Date.now(), true, true);
     if (!initial && f.kind === "sub" && F.agents.has(f.parentId) && !f.finishedEmitted) {
       F.emitFull(f.agentId);
       const sub = F.agents.get(f.agentId);
@@ -1135,6 +1222,10 @@ function createTailer(o, F) {
         discover(false).catch((err) => console.error("[pixel-factory] fallo buscando sesiones:", err));
       }, 5000).unref();
       setInterval(sweep, 10000).unref();
+      setInterval(() => {
+        const now = Date.now();
+        for (const f of files.values()) settleZone(f, now, false, false);
+      }, 5000).unref();
     },
     cwdFor(sessionId) {
       for (const f of files.values()) if (f.kind === "main" && f.sessionId === sessionId) return f.cwd;
@@ -1214,7 +1305,7 @@ function startDemo(F) {
           const options = Array.isArray(fields.options) ? fields.options.filter((x) => typeof x === "string").slice(0, 9) : [];
           fields.approval = {
             requestId: `demo-${crypto.randomUUID().slice(0, 8)}`, kind: "text_question", tool: "", text: fields.questionText, options,
-            input: "", truncated: false, inputHash: "demo", expiresAt: Date.now() + 45000,
+            input: "", truncated: false, inputHash: "demo", expiresAt: Date.now() + 30 * 60e3,
           };
           F.log(id, "assistant", fields.questionText);
           delete fields.questionText;
@@ -1369,8 +1460,13 @@ function startServer(o, F, tailer, token) {
       return { ok: true, message: "Respuesta enviada: la sesión continúa" };
     }
     if (kind === "reply") {
-      const p = F.pending.get(clip(body.requestId, 80));
-      if (!p || p.agentId !== agentId || p.kind !== "text_question") throw new HttpError(409, "No hay una pregunta pendiente con ese id");
+      const rid = clip(body.requestId, 80);
+      const p = F.pending.get(rid);
+      if (!p || p.agentId !== agentId || p.kind !== "text_question") {
+        // The session moved on (or the wait ended) after the card was drawn: drop the stale card.
+        if (a.approval && a.approval.requestId === rid) F.upsert(agentId, { state: "awaiting", currentTask: "Esperando tu respuesta en la terminal" });
+        throw new HttpError(410, "La sesión ya no espera esta respuesta: escríbela en la terminal o envíala como orden");
+      }
       if (Date.now() > p.expiresAt) {
         F.pending.delete(p.requestId);
         throw new HttpError(410, "Plazo vencido: responde en la terminal");
@@ -1429,6 +1525,10 @@ function startServer(o, F, tailer, token) {
       const agentId = tailer ? tailer.resolveAgent(sessionId, clip(body.agentId, 64)) : null;
       if (!agentId) throw new HttpError(409, "Bridge en modo demo");
       if (ev === "delivered") {
+        F.lastDelivered.set(agentId, Date.now());
+        // Queued orders keep the turn going: a text question registered for the same stop no longer waits.
+        const pq = F.pendingFor(agentId);
+        if (pq && pq.kind === "text_question") F.writeDecision(pq, "cancel", false);
         F.upsert(agentId, { message: "Orden entregada a la sesión" });
         return { ok: true };
       }
@@ -1452,8 +1552,12 @@ function startServer(o, F, tailer, token) {
           .filter((x) => typeof x === "string" && x.trim())
           .slice(0, 9)
           .map((x) => clip(oneLine(x), 80));
-        const waitMs = Math.min(55000, Math.max(5000, Number.isFinite(body.waitMs) ? Math.round(body.waitMs) : 45000));
-        const p = { requestId, sessionId, agentId, inputHash, truncated: false, kind: "text_question", expiresAt: Date.now() + waitMs };
+        // The Stop hook also delivers queued orders; when it just did, the turn goes on and nobody needs to answer.
+        if (Date.now() - (F.lastDelivered.get(agentId) || 0) < 15000) return { ok: true, skipped: true };
+        const prev = F.pendingFor(agentId);
+        if (prev && prev.kind === "text_question") F.writeDecision(prev, "cancel", false);
+        const waitMs = Math.min(TEXT_QUESTION_MAX_MS, Math.max(5000, Number.isFinite(body.waitMs) ? Math.round(body.waitMs) : 30 * 60e3));
+        const p = { requestId, sessionId, agentId, inputHash, truncated: false, kind: "text_question", createdAt: Date.now(), expiresAt: Date.now() + waitMs };
         F.pending.set(requestId, p);
         F.upsert(agentId, {
           state: "approval_needed", currentTask: "Pregunta en el chat", tool: "", toolDetail: "",
