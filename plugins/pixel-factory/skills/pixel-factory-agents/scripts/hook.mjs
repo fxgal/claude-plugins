@@ -24,8 +24,10 @@ import crypto from "node:crypto";
 
 const STATE_DIR = process.env.PIXEL_FACTORY_HOME || path.join(os.homedir(), ".claude", "pixel-factory");
 const BRIDGE_FILE = path.join(STATE_DIR, "bridge.json");
+const EXCLUDE_FILE = path.join(STATE_DIR, "exclude.json");
 const INBOX_DIR = path.join(STATE_DIR, "inbox");
 const DECISIONS_DIR = path.join(STATE_DIR, "decisions");
+const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 const SESSION_RE = /^[A-Za-z0-9-]{8,64}$/;
 const REQUEST_RE = /^[0-9a-f-]{36}$/;
 const SKIP_APPROVAL = new Set(["ExitPlanMode", "AskUserQuestion"]);
@@ -487,6 +489,97 @@ async function delivered(bridge, sessionId, agentId) {
   await postHook(bridge, { event: "delivered", sessionId, agentId }, 800).catch((err) => warn("aviso de entrega", err));
 }
 
+function normalizeFsPath(p) {
+  const expanded = p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
+  let resolved = path.resolve(expanded);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    // Path may not exist yet; keep lexical resolution.
+  }
+  const stripped = resolved.replace(/[\\/]+$/, "") || path.sep;
+  return CASE_INSENSITIVE_FS ? stripped.toLowerCase() : stripped;
+}
+function encodeProjectDir(absPath) {
+  const expanded = absPath.startsWith("~/") ? path.join(os.homedir(), absPath.slice(2)) : absPath;
+  let resolved = path.resolve(expanded);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    // Path may not exist yet; keep lexical resolution.
+  }
+  const encoded = resolved.replace(/[\\/]+$/, "").replace(/[^A-Za-z0-9-]/g, "-");
+  return CASE_INSENSITIVE_FS ? encoded.toLowerCase() : encoded;
+}
+function projectDirFromTranscript(tp) {
+  if (!tp) return "";
+  const normalized = tp.replace(/\\/g, "/");
+  const m = /\/projects\/([^/]+)\//.exec(normalized);
+  return m ? m[1] : path.basename(path.dirname(tp));
+}
+function compileExclusions(rawPaths, rawProjects) {
+  const paths = [];
+  const projects = [];
+  for (const v of rawPaths || []) {
+    if (typeof v === "string" && v.trim()) {
+      paths.push({ norm: normalizeFsPath(v.trim()), encoded: encodeProjectDir(v.trim()) });
+    }
+  }
+  for (const v of rawProjects || []) {
+    if (typeof v === "string" && v.trim()) projects.push(v.trim().toLowerCase());
+  }
+  return { paths, projects };
+}
+function loadExclusions() {
+  const rawPaths = [];
+  const rawProjects = [];
+  if (process.env.PIXEL_FACTORY_EXCLUDE_PATHS) {
+    for (const part of process.env.PIXEL_FACTORY_EXCLUDE_PATHS.split(path.delimiter)) rawPaths.push(part);
+  }
+  if (process.env.PIXEL_FACTORY_EXCLUDE_PROJECTS) {
+    for (const part of process.env.PIXEL_FACTORY_EXCLUDE_PROJECTS.split(",")) rawProjects.push(part);
+  }
+  if (privateDir(STATE_DIR)) {
+    if (privateFile(EXCLUDE_FILE)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(EXCLUDE_FILE, "utf8"));
+        if (Array.isArray(parsed)) {
+          for (const p of parsed) rawPaths.push(p);
+        } else if (parsed && typeof parsed === "object") {
+          if (Array.isArray(parsed.paths)) for (const p of parsed.paths) rawPaths.push(p);
+          if (Array.isArray(parsed.projects)) for (const p of parsed.projects) rawProjects.push(p);
+        }
+      } catch (err) {
+        warn("exclude.json ilegible", err);
+      }
+    } else if (fs.existsSync(EXCLUDE_FILE)) {
+      warn("exclude.json ignorado: debe ser fichero regular del usuario con permisos 0600");
+    }
+  }
+  return compileExclusions(rawPaths, rawProjects);
+}
+function isExcludedSession(input, exclusions) {
+  if (!exclusions || (!exclusions.paths.length && !exclusions.projects.length)) return false;
+  const cwdRaw = typeof input.cwd === "string" && input.cwd.trim() ? input.cwd.trim() : "";
+  const cwdNorm = cwdRaw ? normalizeFsPath(cwdRaw) : "";
+  const tp = typeof input.transcript_path === "string" ? input.transcript_path : "";
+  const projectDirRaw = projectDirFromTranscript(tp);
+  const projectDirNorm = CASE_INSENSITIVE_FS ? projectDirRaw.toLowerCase() : projectDirRaw;
+  for (const ex of exclusions.paths) {
+    if (cwdNorm) {
+      if (ex.norm === path.sep || cwdNorm === ex.norm || cwdNorm.startsWith(ex.norm + path.sep)) return true;
+    } else if (projectDirNorm && ex.encoded) {
+      if (projectDirNorm === ex.encoded || projectDirNorm.startsWith(ex.encoded + "-")) return true;
+    }
+  }
+  const cwdLower = cwdRaw.toLowerCase();
+  const dirLower = projectDirRaw.toLowerCase();
+  for (const sub of exclusions.projects) {
+    if ((cwdLower && cwdLower.includes(sub)) || (dirLower && dirLower.includes(sub))) return true;
+  }
+  return false;
+}
+
 async function main() {
   const raw = await readStdin(1500);
   let input;
@@ -499,9 +592,14 @@ async function main() {
   if (!input || typeof input !== "object") return;
   const sessionId = typeof input.session_id === "string" ? input.session_id : "";
   if (!SESSION_RE.test(sessionId)) return;
+  if (isExcludedSession(input, loadExclusions())) return;
   const event = String(input.hook_event_name || "");
   const bridge = await loadBridge();
   if (!bridge) return;
+  if (bridge.exclusions && typeof bridge.exclusions === "object") {
+    const bridgeEx = compileExclusions(bridge.exclusions.paths, bridge.exclusions.projects);
+    if (isExcludedSession(input, bridgeEx)) return;
+  }
 
   const agentId = typeof input.agent_id === "string" && input.agent_id ? input.agent_id : "";
   const target = agentId || "main";

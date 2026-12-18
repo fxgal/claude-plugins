@@ -87,6 +87,8 @@ Opciones útiles:
 | Opción | Para qué |
 |---|---|
 | `--project <texto>` | Solo proyectos cuya carpeta en `~/.claude/projects` contenga ese texto |
+| `--exclude-project <texto>` | Excluye proyectos cuya carpeta contenga este texto (repetible; también `PIXEL_FACTORY_EXCLUDE_PROJECTS`) |
+| `--exclude-path <ruta>` | Excluye sesiones bajo esta ruta (repetible; también `PIXEL_FACTORY_EXCLUDE_PATHS` o `~/.claude/pixel-factory/exclude.json` con `{"paths":[...],"projects":[...]}` en modo `0600`, que también ignora el hook) |
 | `--since-minutes <n>` | Ventana de sesiones (por defecto 60) |
 | `--port <n>` | Otro puerto (por defecto 4321; el artifact solo detecta el 4321) |
 | `--demo` | Reproduce `assets/example-events.json` en bucle, sin leer logs |

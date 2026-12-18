@@ -30,7 +30,9 @@ const VENDOR = {
 };
 const STATE_DIR = process.env.PIXEL_FACTORY_HOME || path.join(os.homedir(), ".claude", "pixel-factory");
 const BRIDGE_FILE = path.join(STATE_DIR, "bridge.json");
+const EXCLUDE_FILE = path.join(STATE_DIR, "exclude.json");
 const NAMES_FILE = path.join(STATE_DIR, "names.json");
+const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 const ALIAS_KEY_RE = /^[A-Za-z0-9_.-]{1,80}$/;
 const MAX_ALIASES = 500;
 const INBOX_DIR = path.join(STATE_DIR, "inbox");
@@ -65,6 +67,9 @@ Opciones:
   --port <n>              Puerto en 127.0.0.1 (por defecto 4321)
   --projects-dir <ruta>   Carpeta de logs de Claude Code (por defecto ~/.claude/projects)
   --project <texto>       Solo proyectos cuya carpeta contenga este texto
+  --exclude-project <txt> Excluye proyectos cuya carpeta contenga este texto (repetible; también
+                          PIXEL_FACTORY_EXCLUDE_PROJECTS o ~/.claude/pixel-factory/exclude.json)
+  --exclude-path <ruta>   Excluye proyectos bajo esta ruta (repetible; también PIXEL_FACTORY_EXCLUDE_PATHS)
   --since-minutes <n>     Sesiones modificadas en los últimos n minutos (por defecto 60)
   --keep-done-minutes <n> Minutos que un subagente terminado sigue en planta (por defecto 15)
   --ticket-url <plantilla> Enlace de cada ticket, con {id} (p. ej. https://linear.app/<workspace>/issue/{id});
@@ -136,6 +141,93 @@ function clearDir(dir) {
     const st = fs.lstatSync(p);
     if (st.isFile() || st.isSymbolicLink()) fs.unlinkSync(p);
   }
+}
+function privateDir(p) {
+  try {
+    const st = fs.lstatSync(p);
+    if (!st.isDirectory()) return false;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+    return (st.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+function privateFile(p) {
+  try {
+    const st = fs.lstatSync(p);
+    if (!st.isFile()) return false;
+    if (typeof process.getuid === "function" && st.uid !== process.getuid()) return false;
+    return (st.mode & 0o077) === 0;
+  } catch {
+    return false;
+  }
+}
+function encodeProjectDir(absPath) {
+  const expanded = absPath.startsWith("~/") ? path.join(os.homedir(), absPath.slice(2)) : absPath;
+  let resolved = path.resolve(expanded);
+  try {
+    resolved = fs.realpathSync(resolved);
+  } catch {
+    // Path may not exist yet; keep lexical resolution.
+  }
+  const encoded = resolved.replace(/[\\/]+$/, "").replace(/[^A-Za-z0-9-]/g, "-");
+  return CASE_INSENSITIVE_FS ? encoded.toLowerCase() : encoded;
+}
+function loadExclusionMatchers(cliPaths, cliProjects) {
+  const rawPaths = [];
+  const encodedPaths = [];
+  const projects = [];
+  const addPath = (v) => {
+    if (typeof v === "string" && v.trim()) {
+      const trimmed = v.trim();
+      rawPaths.push(trimmed);
+      encodedPaths.push(encodeProjectDir(trimmed));
+    }
+  };
+  const addProject = (v) => {
+    if (typeof v === "string" && v.trim()) projects.push(v.trim().toLowerCase());
+  };
+  if (process.env.PIXEL_FACTORY_EXCLUDE_PATHS) {
+    for (const part of process.env.PIXEL_FACTORY_EXCLUDE_PATHS.split(path.delimiter)) addPath(part);
+  }
+  if (process.env.PIXEL_FACTORY_EXCLUDE_PROJECTS) {
+    for (const part of process.env.PIXEL_FACTORY_EXCLUDE_PROJECTS.split(",")) addProject(part);
+  }
+  if (privateDir(STATE_DIR) && privateFile(EXCLUDE_FILE)) {
+    const parsed = safeJsonParse(fs.readFileSync(EXCLUDE_FILE, "utf8"));
+    if (parsed.ok) {
+      const val = parsed.value;
+      if (Array.isArray(val)) {
+        for (const p of val) addPath(p);
+      } else if (val && typeof val === "object") {
+        if (Array.isArray(val.paths)) for (const p of val.paths) addPath(p);
+        if (Array.isArray(val.projects)) for (const p of val.projects) addProject(p);
+      }
+    } else {
+      console.warn(`[pixel-factory] ${EXCLUDE_FILE} no es JSON válido; exclusiones ignoradas`);
+    }
+  } else if (fs.existsSync(EXCLUDE_FILE)) {
+    console.warn(`[pixel-factory] ${EXCLUDE_FILE} ignorado: exige directorio 0700 y fichero 0600 del usuario`);
+  }
+  for (const p of cliPaths) addPath(p);
+  for (const p of cliProjects) addProject(p);
+  return {
+    rawPaths: [...new Set(rawPaths)],
+    encodedPaths: [...new Set(encodedPaths)],
+    projects: [...new Set(projects)],
+  };
+}
+function isProjectDirExcluded(dirName, exclusions) {
+  if (!exclusions) return false;
+  const norm = CASE_INSENSITIVE_FS ? dirName.toLowerCase() : dirName;
+  for (const enc of exclusions.encodedPaths) {
+    if (enc && (norm === enc || norm.startsWith(enc + "-"))) return true;
+  }
+  const lower = dirName.toLowerCase();
+  for (const sub of exclusions.projects) {
+    if (lower.includes(sub)) return true;
+  }
+  return false;
 }
 function pidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -927,6 +1019,7 @@ function createDayLedger(o) {
       for (const d of dirs) {
         if (!d.isDirectory()) continue;
         if (o.project && !d.name.toLowerCase().includes(o.project.toLowerCase())) continue;
+        if (isProjectDirExcluded(d.name, o.exclusions)) continue;
         const pdir = path.join(o.projectsDir, d.name);
         let entries;
         try {
@@ -1557,6 +1650,7 @@ function createTailer(o, F) {
     for (const d of dirs) {
       if (!d.isDirectory()) continue;
       if (o.project && !d.name.toLowerCase().includes(o.project.toLowerCase())) continue;
+      if (isProjectDirExcluded(d.name, o.exclusions)) continue;
       const pdir = path.join(o.projectsDir, d.name);
       let entries;
       try {
@@ -2172,7 +2266,8 @@ function hooksInstalled() {
 
 function parseArgs(argv) {
   const o = {
-    port: 4321, projectsDir: path.join(os.homedir(), ".claude", "projects"), project: "", sinceMinutes: 60, keepDoneMinutes: 15,
+    port: 4321, projectsDir: path.join(os.homedir(), ".claude", "projects"), project: "", excludeProjects: [], excludePaths: [],
+    sinceMinutes: 60, keepDoneMinutes: 15,
     ttlHours: 8, demo: false, force: false, exportFile: null, out: null, includeText: false, help: false,
     ticketUrl: process.env.PIXEL_FACTORY_TICKET_URL || "", gh: true,
   };
@@ -2188,6 +2283,8 @@ function parseArgs(argv) {
       case "--port": o.port = intArg(next(), 1024, 65535, a); break;
       case "--projects-dir": o.projectsDir = path.resolve(next()); break;
       case "--project": o.project = next(); break;
+      case "--exclude-project": o.excludeProjects.push(next()); break;
+      case "--exclude-path": o.excludePaths.push(next()); break;
       case "--since-minutes": o.sinceMinutes = intArg(next(), 1, 7 * 24 * 60, a); break;
       case "--keep-done-minutes": o.keepDoneMinutes = intArg(next(), 0, 24 * 60, a); break;
       case "--ttl-hours": o.ttlHours = intArg(next(), 1, 72, a); break;
@@ -2205,6 +2302,7 @@ function parseArgs(argv) {
   if (o.ticketUrl && !/^https:\/\/[^\s{}]+\{id\}[^\s{}]*$/.test(o.ticketUrl)) {
     throw new UsageError("--ticket-url debe empezar por https:// y contener {id} una vez");
   }
+  o.exclusions = loadExclusionMatchers(o.excludePaths, o.excludeProjects);
   return o;
 }
 
@@ -2243,7 +2341,13 @@ async function main() {
     });
     server.listen(o.port, "127.0.0.1", resolve);
   });
-  const info = { pid: process.pid, port: o.port, token, startedAt: new Date().toISOString() };
+  const info = {
+    pid: process.pid,
+    port: o.port,
+    token,
+    startedAt: new Date().toISOString(),
+    exclusions: { paths: o.exclusions.rawPaths, projects: o.exclusions.projects },
+  };
   fs.writeFileSync(BRIDGE_FILE, JSON.stringify(info), { mode: 0o600 });
   fs.chmodSync(BRIDGE_FILE, 0o600);
 
